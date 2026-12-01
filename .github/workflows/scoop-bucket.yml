@@ -1,0 +1,103 @@
+name: scoop-bucket
+
+# Calls the reusable scoop.yml of non7top/sigstore-shell for the manifest in bucket/.
+# After a release it opens the version bump, tests that branch and merges the PR when the tests pass.
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'bucket/**'
+      - '.github/workflows/scoop-bucket.yml'
+      - 'scripts/scoop-smoke.ps1'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'bucket/**'
+      - '.github/workflows/scoop-bucket.yml'
+      - 'scripts/scoop-smoke.ps1'
+  # The Release workflow uploads the assets before it ends, so the hashes exist by then.
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  schedule:
+    # Fallback if the run after a release failed or was missed.
+    - cron: '20 */4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_run'
+    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@34492c05e93803fdaff150262c6ed5d62c51ed79 # master
+    # A called workflow's jobs, skipped ones included, may not ask for more than the caller job allows.
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      smoke-script: scripts/scoop-smoke.ps1
+
+  # Every Release run ends here, also the ones that released nothing, so compare before starting Windows runners.
+  stale:
+    if: >-
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      stale: ${{ steps.compare.outputs.stale }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          current=$(jq -r .version bucket/scoop-provenance.json)
+          echo "latest release $latest, manifest $current"
+          if [ "v$current" = "$latest" ]; then
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  autoupdate:
+    needs: stale
+    if: needs.stale.outputs.stale == 'true'
+    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@34492c05e93803fdaff150262c6ed5d62c51ed79 # master
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      test: false
+      autoupdate: true
+
+  # The update PR is opened with GITHUB_TOKEN, which starts no checks of its own, so test its commit here.
+  # Testing and merging go by that commit, so a branch another run pushed in between is not merged untested.
+  verify-update:
+    needs: autoupdate
+    if: needs.autoupdate.outputs.updated == 'true'
+    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@34492c05e93803fdaff150262c6ed5d62c51ed79 # master
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      ref: ${{ needs.autoupdate.outputs.sha }}
+      smoke-script: scripts/scoop-smoke.ps1
+
+  merge-update:
+    needs: [autoupdate, verify-update]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge the update PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ needs.autoupdate.outputs.branch }}
+          SHA: ${{ needs.autoupdate.outputs.sha }}
+        run: gh pr merge "$BRANCH" --merge --delete-branch --match-head-commit "$SHA"
