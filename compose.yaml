@@ -1,0 +1,22 @@
+name: scoop-sigstore
+x-labels: &labels
+  local.repo: scoop-sigstore
+  local.purpose: run PowerShell checks for scoop-provenance
+services:
+  pwsh:
+    image: mcr.microsoft.com/powershell:latest
+    labels: {<<: *labels, local.lifecycle: disposable}
+    user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
+    working_dir: /work
+    environment:
+      HOME: /tmp/home
+      POWERSHELL_TELEMETRY_OPTOUT: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      PROV_TEST_RG_ZIP: ${PROV_TEST_RG_ZIP:-}
+      PROV_TEST_GG_MSI: ${PROV_TEST_GG_MSI:-}
+    volumes:
+      - .:/work:ro
+      - ${PROV_TEST_DATA:-./tests/fixtures}:/data:ro
+    tmpfs:
+      - /tmp:exec,mode=1777

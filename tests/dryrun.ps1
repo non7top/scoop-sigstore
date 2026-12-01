@@ -1,0 +1,401 @@
+# Offline checks for libexec/scoop-provenance.ps1: no Pester, no network. HTTP and gh are replaced
+# by fixtures recorded from the real services. Run: pwsh -File tests/dryrun.ps1
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+. (Join-Path (Join-Path $here '..') 'libexec/scoop-provenance.ps1')
+$fx = Join-Path $here 'fixtures'
+
+$RG = 'f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931'
+$GG = '6b83a091e29b40c1e674c9d0a02bf028e663dd4753bd057874dfcceff6676f7d'
+$GH = '8813a72c899900afaa10e3fec8fbc64b908c89dbfe837e95ed2fa500fc140627'
+
+$script:pass = 0
+$script:fail = 0
+function Check([string]$Name, $Cond, $Info) {
+    if ($Cond) { $script:pass++; Write-Host "ok    $Name" } else { $script:fail++; Write-Host "FAIL  $Name  $Info" }
+}
+function Skip([string]$Name, [string]$Why) { Write-Host "skip  $Name ($Why)" }
+
+function Read-Fx([string]$Name) { return ,[IO.File]::ReadAllBytes((Join-Path $fx $Name)) }
+function New-Resp([int]$Status, $Body, [string]$Link = '') {
+    $bytes = if ($Body -is [byte[]]) { $Body } else { [Text.Encoding]::UTF8.GetBytes([string]$Body) }
+    return @{ Status = $Status; Bytes = $bytes; Link = $Link; Error = $null }
+}
+
+$script:Routes = @()
+$script:HttpLog = @()
+function Invoke-Http([string]$Uri, [bool]$Authenticated = $false) {
+    $script:HttpLog += $Uri
+    foreach ($r in $script:Routes) { if ($Uri -match $r.Pattern) { return $r.Response } }
+    return (New-Resp 404 '{"message":"Not Found"}')
+}
+function Set-Routes($Routes) { $script:Routes = $Routes; $script:HttpLog = @() }
+function Route([string]$Pattern, $Response) { return @{ Pattern = $Pattern; Response = $Response } }
+
+$script:GhHandler = { param($a) @{ ExitCode = 1; Stdout = ''; Stderr = 'no handler' } }
+function Invoke-Gh([string[]]$GhArgs) { & $script:GhHandler $GhArgs }
+$script:SscHandler = { param($a) @{ ExitCode = 1; Stdout = ''; Stderr = 'no handler' } }
+function Invoke-Ssc([string[]]$SscArgs) { & $script:SscHandler $SscArgs }
+function Reset-Verifiers { $script:Verifier = $null; $script:TokenResolved = $false; $script:Token = $null }
+
+$rgJson = [Text.Encoding]::UTF8.GetString((Read-Fx 'api-ripgrep.json'))
+$ggJson = [Text.Encoding]::UTF8.GetString((Read-Fx 'api-gg-release.json'))
+$nbJson = [Text.Encoding]::UTF8.GetString((Read-Fx 'api-gh-nullbundle.json'))
+$ripgrepRoutes = @(Route "repos/BurntSushi/ripgrep/attestations/sha256:$RG" (New-Resp 200 $rgJson))
+
+# ---- snappy and bundle decoding
+$plain = Expand-Snappy (Read-Fx 'bundle.sn')
+Check 'snappy: length from header' ($plain.Length -eq 6332) $plain.Length
+$bundle = [Text.Encoding]::UTF8.GetString($plain) | ConvertFrom-Json
+Check 'snappy: output is a sigstore bundle' ($bundle.mediaType -like 'application/vnd.dev.sigstore.bundle*') $bundle.mediaType
+if ($env:PROV_DUMP_DIR) { [IO.File]::WriteAllBytes((Join-Path $env:PROV_DUMP_DIR 'bundle.json'), $plain) }
+
+$rgDoc = $rgJson | ConvertFrom-Json
+$a = Read-Attestation $rgDoc.attestations[0] $RG
+Check 'cert: repo from Source Repository URI' ($a.CertRepo -eq 'BurntSushi/ripgrep') $a.CertRepo
+Check 'cert: workflow' ($a.Workflow -eq 'https://github.com/BurntSushi/ripgrep/.github/workflows/release.yml@refs/tags/16.0.0') $a.Workflow
+Check 'cert: commit' ($a.Commit -eq '669cb4c755db20b26c3af3d923c042ae224c7496') $a.Commit
+Check 'cert: ref' ($a.Ref -eq 'refs/tags/16.0.0') $a.Ref
+Check 'cert: signed_at from NotBefore' ($a.SignedAt -eq '2026-11-22T22:56:46Z') $a.SignedAt
+Check 'cert: statement subject matches digest' $a.SubjectMatches
+Check 'cert: not a release attester' (-not $a.ReleaseAttester)
+Check 'cert: no error' ($null -eq $a.Error) $a.Error
+
+$ggDoc = $ggJson | ConvertFrom-Json
+$g = Read-Attestation $ggDoc.attestations[0] $GG
+Check 'release attester: detected' $g.ReleaseAttester
+Check 'release attester: no repo in certificate' ($null -eq $g.CertRepo) $g.CertRepo
+Check 'release attester: subject matches' $g.SubjectMatches
+
+Set-Routes @(Route 'fixture\.invalid/bundle-0\.sn' (New-Resp 200 (Read-Fx 'bundle.sn')))
+$nbDoc = $nbJson | ConvertFrom-Json
+Check 'null bundle fixture has bundle = null' ($null -eq $nbDoc.attestations[0].bundle)
+$n = Read-Attestation $nbDoc.attestations[0] $GH
+Check 'bundle_url: followed' ($n.Source -eq 'bundle_url' -and $null -eq $n.Error) $n.Error
+Check 'bundle_url: first attestation is a release attestation' ($n.ReleaseAttester -and $null -eq $n.CertRepo) "CertRepo=$($n.CertRepo) Release=$($n.ReleaseAttester)"
+Check 'bundle_url: subject matches' $n.SubjectMatches
+Set-Routes @(Route 'fixture\.invalid/bundle-1\.sn' (New-Resp 200 (Read-Fx 'bundle-1.sn')))
+$n1 = Read-Attestation $nbDoc.attestations[1] $GH
+Check 'bundle_url: second attestation is build provenance from cli/cli' ($n1.CertRepo -eq 'cli/cli' -and $n1.Workflow -like '*deployment.yml@refs/heads/trunk' -and $n1.SubjectMatches) "$($n1.CertRepo) $($n1.Workflow) $($n1.Error)"
+Set-Routes @(
+    Route "repos/cli/cli/attestations/sha256:$GH" (New-Resp 200 $nbJson)
+    Route 'fixture\.invalid/bundle-0\.sn' (New-Resp 200 (Read-Fx 'bundle.sn'))
+    Route 'fixture\.invalid/bundle-1\.sn' (New-Resp 200 (Read-Fx 'bundle-1.sn')))
+Check 'verdict: both bundles only via bundle_url still give attested-by-repo' ((Get-LookupVerdict 'cli/cli' $GH).Verdict -eq 'attested-by-repo')
+Set-Routes @(Route 'fixture\.invalid/bundle-0\.sn' (New-Resp 200 (Read-Fx 'bundle.sn')))
+Set-Routes @(Route 'fixture\.invalid/bundle-0\.sn' (New-Resp 403 'denied'))
+$n2 = Read-Attestation $nbDoc.attestations[0] $GH
+Check 'bundle_url: fetch failure is reported' ($n2.Error -like 'bundle_url answered 403*') $n2.Error
+
+# ---- lookup verdicts
+Set-Routes $ripgrepRoutes
+$v = Get-LookupVerdict 'BurntSushi/ripgrep' $RG
+Check 'verdict: attested-by-repo' ($v.Verdict -eq 'attested-by-repo') $v.Detail
+Check 'verdict: repo comparison ignores case' ((Get-LookupVerdict 'burntsushi/RIPGREP' $RG).Verdict -eq 'attested-by-repo')
+Check 'verdict: sends authenticated API call to api.github.com' ($script:HttpLog[0] -like 'https://api.github.com/repos/BurntSushi/ripgrep/attestations/sha256:*per_page=100*') $script:HttpLog[0]
+
+Set-Routes @(
+    Route "repos/other/tool/attestations/sha256:$RG" (New-Resp 200 $rgJson)
+    Route 'repos/other/tool$' (New-Resp 200 '{"full_name":"other/tool"}')
+    Route 'repos/BurntSushi/ripgrep$' (New-Resp 200 '{"full_name":"BurntSushi/ripgrep"}'))
+$m = Get-LookupVerdict 'other/tool' $RG
+Check 'verdict: mismatch when the certificate names another repo' ($m.Verdict -eq 'mismatch' -and $m.CertRepo -eq 'BurntSushi/ripgrep') "$($m.Verdict) $($m.CertRepo)"
+
+Set-Routes @(
+    Route "repos/old/name/attestations/sha256:$RG" (New-Resp 200 $rgJson)
+    Route 'repos/old/name$' (New-Resp 200 '{"full_name":"BurntSushi/ripgrep"}')
+    Route 'repos/BurntSushi/ripgrep$' (New-Resp 200 '{"full_name":"BurntSushi/ripgrep"}'))
+$rn = Get-LookupVerdict 'old/name' $RG
+Check 'verdict: renamed repo counts as attested, with a note' ($rn.Verdict -eq 'attested-by-repo' -and $rn.Detail -like 'repo renamed*') "$($rn.Verdict) $($rn.Detail)"
+
+Set-Routes @(Route "repos/gulbanana/gg/attestations/sha256:$GG" (New-Resp 200 $ggJson))
+Check 'verdict: release-attestation-only' ((Get-LookupVerdict 'gulbanana/gg' $GG).Verdict -eq 'release-attestation-only')
+
+Set-Routes @()
+Check 'verdict: 404 is not-attested' ((Get-LookupVerdict 'a/b' $RG).Verdict -eq 'not-attested')
+Set-Routes @(Route 'attestations' (New-Resp 500 'oops'))
+$e = Get-LookupVerdict 'a/b' $RG
+Check 'verdict: 500 is error, not not-attested' ($e.Verdict -eq 'error' -and $e.Detail -like '*HTTP 500*') $e.Detail
+Set-Routes @(Route 'attestations' (New-Resp 403 '{"message":"rate limit"}'))
+$e = Get-LookupVerdict 'a/b' $RG
+Check 'verdict: 403 is error with a hint' ($e.Verdict -eq 'error' -and $e.Detail -like '*GH_TOKEN*') $e.Detail
+Set-Routes @(Route 'attestations' (New-Resp 200 'not json'))
+Check 'verdict: bad JSON is error' ((Get-LookupVerdict 'a/b' $RG).Verdict -eq 'error')
+Set-Routes @(Route 'attestations' (New-Resp 200 '{"attestations":[]}'))
+Check 'verdict: empty list is not-attested' ((Get-LookupVerdict 'a/b' $RG).Verdict -eq 'not-attested')
+Set-Routes @(Route "repos/BurntSushi/ripgrep/attestations/sha256:$GG" (New-Resp 200 $rgJson))
+$sm = Get-LookupVerdict 'BurntSushi/ripgrep' $GG
+Check 'verdict: statement for another digest is error' ($sm.Verdict -eq 'error' -and $sm.Detail -like 'statement subject*') $sm.Detail
+
+Set-Routes @(
+    Route '&page=1$' (New-Resp 200 '{"attestations":[]}' '<https://api.github.com/x?page=2>; rel="next"')
+    Route '&page=2$' (New-Resp 200 $rgJson))
+Check 'lookup: follows rel=next' ((Get-Attestations 'BurntSushi/ripgrep' $RG).Items.Count -eq 1)
+
+# ---- descriptors, manifest files, arguments, policy
+$d = Get-FileDescriptor 'https://github.com/o/r/releases/download/v1%2Fx/App-1.zip#/dl.7z' ('SHA256:' + $RG.ToUpper())
+Check 'descriptor: repo, tag, asset, hash' ($d.Repo -eq 'o/r' -and $d.Tag -eq 'v1/x' -and $d.Asset -eq 'App-1.zip' -and $d.Sha256 -eq $RG -and -not $d.NotApplicable) ($d | Out-String)
+Check 'descriptor: other host is not-applicable' ((Get-FileDescriptor 'https://example.com/a.zip' $RG).NotApplicable -like 'not a GitHub*')
+Check 'descriptor: source archive is not-applicable' ((Get-FileDescriptor 'https://github.com/o/r/archive/v1.zip' $RG).NotApplicable -like 'not a GitHub*')
+Check 'descriptor: sha1 is not-applicable' ((Get-FileDescriptor 'https://github.com/o/r/releases/download/v1/a.zip' 'da39a3ee5e6b4b0d3255bfef95601890afd80709').NotApplicable -like '*not sha256')
+Check 'descriptor: missing hash is not-applicable' ((Get-FileDescriptor 'https://github.com/o/r/releases/download/v1/a.zip' $null).NotApplicable -like '*no hash')
+
+$mf = [pscustomobject]@{ version = '1'; url = @('https://github.com/o/r/releases/download/v1/a.zip', 'https://github.com/o/r/releases/download/v1/b.zip'); hash = @($RG, $GG) }
+$files = @(Get-ManifestFiles $mf @('64bit'))
+Check 'manifest files: array url pairs with array hash' ($files.Count -eq 2 -and $files[1].Hash -eq $GG)
+$rgMan = Get-Content (Join-Path $fx 'manifest-ripgrep.json') -Raw | ConvertFrom-Json
+$archNames = @($rgMan.architecture.PSObject.Properties.Name)
+Check 'manifest files: --all style lists every architecture' (@(Get-ManifestFiles $rgMan $archNames).Count -eq $archNames.Count) ($archNames -join ',')
+Check 'manifest files: only the installed architecture by default' (@(Get-ManifestFiles $rgMan @('64bit')).Count -eq 1)
+
+$o = Read-Args @('ripgrep', '-g', '--all', '--json', '--no-receipt', '--policy', 'enforce')
+Check 'args: all options' ($o.App -eq 'ripgrep' -and $o.Global -and $o.All -and $o.Json -and $o.NoReceipt -and $o.Policy -eq 'enforce' -and -not $o.Bad)
+Check 'args: --policy=x form' ((Read-Args @('a', '--policy=warn')).Policy -eq 'warn')
+Check 'args: unknown option is rejected' ($null -ne (Read-Args @('a', '--nope')).Bad)
+Check 'args: second app is rejected' ($null -ne (Read-Args @('a', 'b')).Bad)
+
+$rs = @(
+    [ordered]@{ verdict = 'attested-by-repo'; verified = $true }, [ordered]@{ verdict = 'not-attested' }, [ordered]@{ verdict = 'release-attestation-only'; verified = $true },
+    [ordered]@{ verdict = 'error' }, [ordered]@{ verdict = 'not-applicable' })
+Check 'policy: off never fails' (@(Get-PolicyFailures $rs 'off' $true $true).Count -eq 0)
+Check 'policy: warn never fails' (@(Get-PolicyFailures $rs 'warn' $true $true).Count -eq 0)
+Check 'policy: enforce alone ignores missing attestations and errors' (@(Get-PolicyFailures $rs 'enforce' $false $false).Count -eq 0)
+Check 'policy: enforce + strict fails on error' (@(Get-PolicyFailures $rs 'enforce' $true $false).Count -eq 1)
+Check 'policy: enforce + require fails on not-attested and release-only' (@(Get-PolicyFailures $rs 'enforce' $false $true).Count -eq 2)
+Check 'policy: mismatch and verification-failed always fail under enforce' (@(Get-PolicyFailures @([ordered]@{ verdict = 'mismatch' }, [ordered]@{ verdict = 'verification-failed' }) 'enforce' $false $false).Count -eq 2)
+
+$unv = @([ordered]@{ verdict = 'attested-by-repo'; verified = $false; backend = 'lookup'; detail = $null }, [ordered]@{ verdict = 'release-attestation-only'; verified = $false; backend = 'lookup'; detail = $null })
+Check 'policy: enforce fails lookup-only attested results' (@(Get-PolicyFailures $unv 'enforce' $false $false).Count -eq 2 -and $unv[0].detail -match 'gh auth login')
+Check 'policy: warn accepts lookup-only attested results' (@(Get-PolicyFailures $unv 'warn' $true $true).Count -eq 0)
+
+# ---- whole command against a fake scoop root
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ('scoop-prov-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+function New-FakeApp([string]$Root, [string]$App, $Manifest, [string]$Arch) {
+    $ver = [string]$Manifest.version
+    $vdir = Join-Path (Join-Path (Join-Path $Root 'apps') $App) $ver
+    New-Item -ItemType Directory -Force $vdir | Out-Null
+    $Manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $vdir 'scoop-manifest.json')
+    (@{ architecture = $Arch; bucket = 'main' } | ConvertTo-Json) | Set-Content -LiteralPath (Join-Path $vdir 'scoop-install.json')
+    New-Item -ItemType SymbolicLink -Path (Join-Path (Join-Path (Join-Path $Root 'apps') $App) 'current') -Target $vdir | Out-Null
+    return $vdir
+}
+function Run-Cmd([string[]]$CmdArgs) {
+    $all = @(Invoke-Provenance $CmdArgs 6>&1)
+    $code = @($all | Where-Object { $_ -is [int] })[-1]
+    $text = (@($all | Where-Object { $_ -isnot [int] }) | ForEach-Object { "$_" }) -join "`n"
+    return @{ Code = $code; Text = $text }
+}
+
+$env:SCOOP = $tmp
+$env:XDG_CONFIG_HOME = Join-Path $tmp 'xdg'
+$vdir = New-FakeApp $tmp 'ripgrep' $rgMan '64bit'
+Set-Routes $ripgrepRoutes
+Reset-Verifiers
+
+$r = Run-Cmd @('ripgrep')
+Check 'run: exit 0 under default policy off' ($r.Code -eq 0) $r.Text
+Check 'run: prints the verdict and repo' ($r.Text -match 'attested-by-repo\s+BurntSushi/ripgrep') $r.Text
+Check 'run: says lookup only when nothing verified the signature' ($r.Text -match 'signature not verified') $r.Text
+Check 'run: says no verifier was found' ($r.Text -match 'no verifier found') $r.Text
+$rc = Join-Path $vdir 'provenance.json'
+Check 'run: receipt written beside scoop-manifest.json' (Test-Path $rc)
+$rj = Get-Content $rc -Raw | ConvertFrom-Json
+Check 'receipt: fields' ($rj.schema -eq 1 -and $rj.app -eq 'ripgrep' -and $rj.version -eq $rgMan.version -and $rj.policy -eq 'off' -and $rj.files[0].verdict -eq 'attested-by-repo' -and $rj.files[0].verified -eq $false -and $rj.files[0].backend -eq 'lookup' -and $rj.files[0].sha256 -eq $RG -and $rj.files[0].commit -eq '669cb4c755db20b26c3af3d923c042ae224c7496') ($rj | ConvertTo-Json -Depth 5)
+$bytes = [IO.File]::ReadAllBytes($rc)
+Check 'receipt: UTF-8 without BOM' (-not ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB))
+
+Remove-Item $rc
+$r = Run-Cmd @('ripgrep', '--no-receipt')
+Check 'run: --no-receipt writes nothing' (-not (Test-Path $rc))
+$r = Run-Cmd @('ripgrep', '--json', '--no-receipt')
+$jj = $r.Text | ConvertFrom-Json
+Check 'run: --json prints a receipt' ($jj.files[0].verdict -eq 'attested-by-repo') $r.Text
+
+$r = Run-Cmd @('nosuchapp')
+Check 'run: app not installed exits 1' ($r.Code -eq 1 -and $r.Text -match "isn't installed") $r.Text
+$r = Run-Cmd @()
+Check 'run: missing app exits 1' ($r.Code -eq 1)
+$r = Run-Cmd @('ripgrep', '--all', '--no-receipt', '--json')
+$jj = $r.Text | ConvertFrom-Json
+Check 'run: --all checks every architecture' (@($jj.files).Count -eq $archNames.Count) $r.Text
+
+# policy through config file and flags, with a mismatching URL repo
+$mmMan = $rgMan | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+$mmMan.architecture.'64bit'.url = $mmMan.architecture.'64bit'.url -replace 'BurntSushi/ripgrep', 'other/tool'
+$vdir2 = New-FakeApp $tmp 'mm' $mmMan '64bit'
+Set-Routes @(
+    Route "repos/other/tool/attestations/sha256:$RG" (New-Resp 200 $rgJson)
+    Route 'repos/other/tool$' (New-Resp 200 '{"full_name":"other/tool"}')
+    Route 'repos/BurntSushi/ripgrep$' (New-Resp 200 '{"full_name":"BurntSushi/ripgrep"}'))
+$r = Run-Cmd @('mm', '--no-receipt')
+Check 'run: mismatch printed, exit 0 under off' ($r.Code -eq 0 -and $r.Text -match 'mismatch') $r.Text
+$r = Run-Cmd @('mm', '--no-receipt', '--policy', 'enforce')
+Check 'run: enforce exits 2 on mismatch' ($r.Code -eq 2) $r.Text
+New-Item -ItemType Directory -Force (Join-Path $env:XDG_CONFIG_HOME 'scoop') | Out-Null
+'{"provenance":"enforce"}' | Set-Content (Join-Path (Join-Path $env:XDG_CONFIG_HOME 'scoop') 'config.json')
+$r = Run-Cmd @('mm', '--no-receipt')
+Check 'run: policy read from the scoop config file' ($r.Code -eq 2) $r.Text
+$r = Run-Cmd @('mm', '--no-receipt', '--policy', 'warn')
+Check 'run: --policy overrides the config' ($r.Code -eq 0) $r.Text
+Remove-Item (Join-Path (Join-Path $env:XDG_CONFIG_HOME 'scoop') 'config.json')
+
+# Scoop's own get_config reads a missing key as a property; under this script's strict mode that throws
+function get_config($name, $default) {
+    $scoopConfig = [pscustomobject]@{ root_path = 'x' }
+    if ($null -eq $scoopConfig.$name -and $null -ne $default) { return $default }
+    return $scoopConfig.$name
+}
+$errBefore = $Error.Count
+$pv = Get-ProvConfig 'provenance' 'off'
+Check 'scoop get_config with a missing key: no error, default returned' ($pv -eq 'off' -and $Error.Count -eq $errBefore) "value=$pv new errors=$($Error.Count - $errBefore)"
+Remove-Item function:\get_config
+
+# cached download and verifier backends
+$zip = $env:PROV_TEST_RG_ZIP
+$cache = Join-Path $tmp 'cache'
+New-Item -ItemType Directory -Force $cache | Out-Null
+$ghVerifyOk = [Text.Encoding]::UTF8.GetString((Read-Fx 'gh-verify-ripgrep.json'))
+function gh { }
+$script:GhCalls = @()
+$script:GhHandler = {
+    param($a)
+    $script:GhCalls += ,$a
+    if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'gh version 0.0-test'; Stderr = '' } }
+    if ($a[0] -eq 'auth' -and $a[1] -eq 'status') { return @{ ExitCode = $script:GhLogin; Stdout = ''; Stderr = '' } }
+    if ($a[0] -eq 'auth' -and $a[1] -eq 'token') { return @{ ExitCode = 0; Stdout = 'ghp_faketoken'; Stderr = '' } }
+    if ($a[0] -eq 'attestation') { return $script:GhVerify }
+    if ($a[0] -eq 'release') { return $script:GhRelease }
+    return @{ ExitCode = 1; Stdout = ''; Stderr = 'unexpected' }
+}
+Set-Routes $ripgrepRoutes
+
+$script:GhLogin = 1
+Reset-Verifiers
+$r = Run-Cmd @('ripgrep', '--no-receipt')
+Check 'gh not logged in: says so and names the fix' ($r.Text -match 'gh auth login') $r.Text
+Check 'gh not logged in: lookup still works' ($r.Text -match 'attested-by-repo') $r.Text
+Check 'gh not logged in: no gh attestation call' (@($script:GhCalls | Where-Object { $_[0] -eq 'attestation' }).Count -eq 0)
+
+$script:GhLogin = 0
+if ($zip -and (Test-Path $zip)) {
+    Copy-Item $zip (Join-Path $cache 'ripgrep#16.0.0#abc1234.zip')
+    $script:GhVerify = @{ ExitCode = 0; Stdout = $ghVerifyOk; Stderr = '' }
+    Reset-Verifiers; $script:GhCalls = @()
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    $call = @($script:GhCalls | Where-Object { $_[0] -eq 'attestation' })[0]
+    Check 'gh backend: called with the cached file and the URL repo' ($call -and $call[1] -eq 'verify' -and $call[2] -like '*ripgrep#16.0.0#abc1234.zip' -and $call[3] -eq '--repo' -and $call[4] -eq 'BurntSushi/ripgrep') ($call -join ' ')
+    Check 'gh backend: verified, from the verified certificate' ($r.Text -match 'signature verified by gh attestation verify' -and $r.Text -match 'commit 669cb4c') $r.Text
+    $savedGh = $env:GH_TOKEN; $savedGithub = $env:GITHUB_TOKEN; $env:GH_TOKEN = $null; $env:GITHUB_TOKEN = $null
+    Reset-Verifiers
+    Check 'API token comes from gh auth token when no env token is set' ((Get-ApiToken) -eq 'ghp_faketoken')
+    $env:GH_TOKEN = 'envtoken'; Reset-Verifiers
+    Check 'API token: GH_TOKEN wins over gh' ((Get-ApiToken) -eq 'envtoken')
+    $env:GH_TOKEN = $savedGh; $env:GITHUB_TOKEN = $savedGithub; Reset-Verifiers
+    $r = Run-Cmd @('ripgrep')
+    $rj = Get-Content $rc -Raw | ConvertFrom-Json
+    Check 'receipt: verified true and backend recorded' ($rj.files[0].verified -eq $true -and $rj.files[0].backend -eq 'gh attestation verify' -and $rj.files[0].backend_version -eq 'gh version 0.0-test' -and $rj.files[0].signed_at -eq '2026-11-22T22:56:46Z') ($rj.files[0] | ConvertTo-Json)
+    Check 'receipt: token never written' ((Get-Content $rc -Raw) -notmatch 'ghp_')
+
+    $script:GhVerify = @{ ExitCode = 1; Stdout = 'Error: verifying with issuer sigstore.dev'; Stderr = '' }
+    Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+    Check 'gh backend: failure after a positive lookup is verification-failed, exit 2' ($r.Text -match 'verification-failed' -and $r.Code -eq 2) $r.Text
+
+    Remove-Item (Join-Path $cache 'ripgrep#16.0.0#abc1234.zip')
+    $script:GhVerify = @{ ExitCode = 1; Stdout = ''; Stderr = 'must not be called' }
+    $script:GhCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'no cached download: no verifier call, lookup only' (@($script:GhCalls | Where-Object { $_[0] -eq 'attestation' }).Count -eq 0 -and $r.Text -match 'signature not verified') $r.Text
+
+    [IO.File]::WriteAllText((Join-Path $cache 'ripgrep#16.0.0#bad.zip'), 'not the real file')
+    Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'cached file with another sha256 is not verified' ($r.Text -match 'different sha256' -and $r.Text -match 'signature not verified') $r.Text
+    Remove-Item (Join-Path $cache 'ripgrep#16.0.0#bad.zip')
+
+    function sigstore-shell-cli { }
+    $script:GhLogin = 1
+    $script:SscHandler = { param($a) $script:SscCalls += ,$a; if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 0; Stdout = 'ok'; Stderr = '' } }
+    $script:SscCalls = @()
+    Copy-Item $zip (Join-Path $cache 'ripgrep#16.0.0#abc1234.zip')
+    Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    $sc = @($script:SscCalls | Where-Object { $_[0] -eq 'verify' })[0]
+    Check 'sigstore-shell-cli: used when gh is not logged in (wrapper only; the real CLI is not tested)' ($sc -and $sc[2] -eq '--repo' -and $r.Text -match 'signature verified by sigstore-shell-cli') $r.Text
+    $script:SscHandler = { param($a) if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 12; Stdout = 'LOOKUP FAILED'; Stderr = '' } }
+    Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+    Check 'sigstore-shell-cli exit 12 (lookup failed): not a failed signature, but not verified, so enforce still stops' ($r.Text -notmatch 'verification-failed' -and $r.Text -match 'could not check' -and $r.Code -eq 2) $r.Text
+    $script:SscHandler = { param($a) if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 13; Stdout = 'ATTESTATION DID NOT VERIFY'; Stderr = '' } }
+    Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'sigstore-shell-cli exit 13: verification-failed' ($r.Text -match 'verification-failed') $r.Text
+
+    $script:GhLogin = 0
+    $script:GhVerify = @{ ExitCode = 0; Stdout = $ghVerifyOk; Stderr = '' }
+    $script:SscHandler = { param($a) $script:SscCalls += ,$a; if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 0; Stdout = 'ok'; Stderr = '' } }
+    $script:SscCalls = @(); $script:GhCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'both installed, gh logged in: sigstore-shell-cli goes first and gh is not called' (@($script:SscCalls | Where-Object { $_[0] -eq 'verify' }).Count -eq 1 -and @($script:GhCalls | Where-Object { $_[0] -eq 'attestation' }).Count -eq 0 -and $r.Text -match 'signature verified by sigstore-shell-cli') $r.Text
+    $script:SscHandler = { param($a) if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 12; Stdout = 'LOOKUP FAILED'; Stderr = '' } }
+    $script:GhCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'sigstore-shell-cli could not check (exit 12) and gh is logged in: falls back to gh' (@($script:GhCalls | Where-Object { $_[0] -eq 'attestation' }).Count -eq 1 -and $r.Text -match 'signature verified by gh attestation verify') $r.Text
+    $script:SscHandler = { param($a) if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 13; Stdout = 'ATTESTATION DID NOT VERIFY'; Stderr = '' } }
+    $script:GhCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'sigstore-shell-cli exit 13 with gh logged in: no second opinion from gh, verification-failed' (@($script:GhCalls | Where-Object { $_[0] -eq 'attestation' }).Count -eq 0 -and $r.Text -match 'verification-failed') $r.Text
+    Remove-Item function:\sigstore-shell-cli
+    Remove-Item (Join-Path $cache 'ripgrep#16.0.0#abc1234.zip')
+} else {
+    Skip 'gh and sigstore-shell-cli backend tests' 'PROV_TEST_RG_ZIP not set'
+}
+
+$ggMan = [pscustomobject]@{ version = '0.46.0'; architecture = [pscustomobject]@{ '64bit' = [pscustomobject]@{ url = 'https://github.com/gulbanana/gg/releases/download/v0.46.0/gg_0.46.0_x64_en-US.msi'; hash = $GG } } }
+New-FakeApp $tmp 'gg' $ggMan '64bit' | Out-Null
+Set-Routes @(Route "repos/gulbanana/gg/attestations/sha256:$GG" (New-Resp 200 $ggJson))
+$script:GhLogin = 0
+Reset-Verifiers
+$r = Run-Cmd @('gg', '--no-receipt')
+Check 'release-only: verdict printed without a file' ($r.Text -match 'release-attestation-only\s+gulbanana/gg') $r.Text
+$msi = $env:PROV_TEST_GG_MSI
+if ($msi -and (Test-Path $msi)) {
+    Copy-Item $msi (Join-Path $cache 'gg#0.46.0#abc1234.msi')
+    $script:GhRelease = @{ ExitCode = 0; Stdout = 'Verification succeeded'; Stderr = '' }
+    $script:GhCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('gg', '--no-receipt')
+    $call = @($script:GhCalls | Where-Object { $_[0] -eq 'release' })[0]
+    Check 'release-only: gh release verify-asset with tag and repo' ($call -and $call[1] -eq 'verify-asset' -and $call[2] -eq 'v0.46.0' -and $call[4] -eq '-R' -and $call[5] -eq 'gulbanana/gg') ($call -join ' ')
+    Check 'release-only: verified, verdict unchanged' ($r.Text -match 'release-attestation-only' -and $r.Text -match 'signature verified by gh release verify-asset') $r.Text
+} else {
+    Skip 'release verify-asset test' 'PROV_TEST_GG_MSI not set'
+}
+
+# ---- status
+function gh { }
+$script:GhHandler = { param($a) if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'gh version 0.0-test'; Stderr = '' } }; return @{ ExitCode = 0; Stdout = 'ok'; Stderr = '' } }
+$savedTok = $env:GH_TOKEN; $env:GH_TOKEN = 'statustoken'
+Set-Routes @((Route 'api.github.com/rate_limit' (New-Resp 200 '{"resources":{"core":{"limit":5000,"remaining":4990}}}')))
+Reset-Verifiers
+$r = Run-Cmd @('status')
+Check 'status: reports gh, token source and rate limit, exit 0' ($r.Code -eq 0 -and $r.Text -match 'gh version 0.0-test, logged in' -and $r.Text -match '4990 of 5000' -and $r.Text -match 'token from GH_TOKEN' -and $r.Text -match 'signature checks via gh attestation verify') $r.Text
+Check 'status: token value is never printed' ($r.Text -notmatch 'statustoken')
+$r = Run-Cmd @('status', '--json')
+$sj = $r.Text | ConvertFrom-Json
+Check 'status: --json' ($sj.gh.logged_in -eq $true -and $sj.github_api.remaining -eq 4990 -and $sj.signature_verification -eq 'gh attestation verify') $r.Text
+Set-Routes @((Route 'api.github.com/rate_limit' (New-Resp 403 '{}')))
+Reset-Verifiers
+$r = Run-Cmd @('status')
+Check 'status: API failure gives exit 1' ($r.Code -eq 1 -and $r.Text -match 'NOT reachable \(HTTP 403\)') $r.Text
+Remove-Item function:\gh
+$env:GH_TOKEN = $savedTok
+$script:GhHandler = { param($a) @{ ExitCode = 1; Stdout = ''; Stderr = 'no handler' } }
+Reset-Verifiers
+Set-Routes @((Route 'api.github.com/rate_limit' (New-Resp 200 '{"resources":{"core":{"limit":60,"remaining":59}}}')))
+$r = Run-Cmd @('status')
+Check 'status: no verifier gives exit 1 and says lookups only' ($r.Code -eq 1 -and $r.Text -match 'none available') $r.Text
+
+Remove-Item -Recurse -Force $tmp
+Write-Host ''
+Write-Host "$($script:pass) passed, $($script:fail) failed"
+exit $(if ($script:fail -gt 0) { 1 } else { 0 })
