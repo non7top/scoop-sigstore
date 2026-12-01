@@ -239,6 +239,17 @@ $r = Run-Cmd @('mm', '--no-receipt', '--policy', 'warn')
 Check 'run: --policy overrides the config' ($r.Code -eq 0) $r.Text
 Remove-Item (Join-Path (Join-Path $env:XDG_CONFIG_HOME 'scoop') 'config.json')
 
+# Scoop's own get_config reads a missing key as a property; under this script's strict mode that throws
+function get_config($name, $default) {
+    $scoopConfig = [pscustomobject]@{ root_path = 'x' }
+    if ($null -eq $scoopConfig.$name -and $null -ne $default) { return $default }
+    return $scoopConfig.$name
+}
+$errBefore = $Error.Count
+$pv = Get-ProvConfig 'provenance' 'off'
+Check 'scoop get_config with a missing key: no error, default returned' ($pv -eq 'off' -and $Error.Count -eq $errBefore) "value=$pv new errors=$($Error.Count - $errBefore)"
+Remove-Item function:\get_config
+
 # cached download and verifier backends
 $zip = $env:PROV_TEST_RG_ZIP
 $cache = Join-Path $tmp 'cache'

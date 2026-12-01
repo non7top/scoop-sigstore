@@ -60,7 +60,7 @@ function Read-ConfigFile {
 function Get-ProvConfig([string]$Name, $Default) {
     $Name = $Name.ToLowerInvariant()
     if (Get-Command get_config -ErrorAction SilentlyContinue) {
-        $v = get_config $Name
+        $v = & { Set-StrictMode -Off; get_config $Name }
     } else {
         $v = Get-PropValue (Read-ConfigFile) $Name
     }
