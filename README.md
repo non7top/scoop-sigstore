@@ -2,7 +2,7 @@
 
 `scoop provenance <app>` checks which GitHub repo built the files an installed Scoop app was downloaded from. It uses the Sigstore build attestations that publishers already create on GitHub, so it needs no change by publishers and no change to Scoop.
 
-Status: early. The offline tests pass on Linux with PowerShell 7. `scoop provenance status` has run once on Windows PowerShell 5.1 through a real Scoop install. Checking an installed app has not been run on Windows yet.
+Status: early. The offline tests pass on Linux with PowerShell 7. On Windows PowerShell 5.1 with a real Scoop install, `scoop provenance status` and `scoop provenance ripgrep` (verified by `sigstore-shell-cli`, no token, no `gh`) have each run once. Other apps, `gh` as the verifier, PowerShell 7 and the policy settings have not been run on Windows.
 
 ## Install
 
