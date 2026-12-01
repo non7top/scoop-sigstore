@@ -16,9 +16,10 @@ scoop bucket add sigstore-shell https://github.com/non7top/sigstore-shell
 scoop install sigstore-shell-cli ripgrep
 if ($LASTEXITCODE -ne 0) { throw "scoop install exited with $LASTEXITCODE" }
 
-$out = (scoop provenance ripgrep | Out-String)
+$out = (scoop provenance ripgrep *>&1 | Out-String)
+$code = $LASTEXITCODE
 Write-Host $out
-if ($LASTEXITCODE -ne 0) { throw "scoop provenance ripgrep exited with $LASTEXITCODE" }
+if ($code -ne 0) { throw "scoop provenance ripgrep exited with $code" }
 if ($out -notmatch 'attested-by-repo' -or $out -notmatch 'signature verified by sigstore-shell-cli') {
     throw 'scoop provenance ripgrep did not report a signature verified by sigstore-shell-cli'
 }
