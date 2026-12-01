@@ -335,10 +335,14 @@ Windows PowerShell 5.1 (Desktop) through a real Scoop install, with no gh and no
 sigstore-shell-cli 0.4.2, reached the API (59 of 60 requests left) and reported signature checks via
 sigstore-shell-cli. It also printed two PropertyNotFoundStrict errors from Scoop's `get_config`,
 because the shim's strict mode applied inside that call; fixed by calling it with strict mode off,
-covered by a test that reproduces the error. No app has been checked on Windows yet.
+covered by a test that reproduces the error. A second run, on the same machine with no token and no gh: `scoop install ripgrep` (16.0.0, Main bucket),
+then `scoop provenance ripgrep` gave attested-by-repo for the 64bit zip, workflow release.yml at
+refs/tags/16.0.0, commit 669cb4c, "signature verified by sigstore-shell-cli", and wrote
+`apps\ripgrep\16.0.0\provenance.json`. So the cached download, the `current` junction and
+`sigstore-shell-cli verify` on a real file work on Windows.
 
-Not tested: checking an installed app on Windows (`scoop provenance <app>`, the junction `current`,
-the cached download, `sigstore-shell-cli verify` on a real file there), PowerShell 7 on Windows, a real `gh attestation verify`
+Not tested: PowerShell 7 on Windows, an app whose cached download is gone, `--all`, `--json` and the
+enforce policy on Windows, a real `gh attestation verify`
 or `gh release verify-asset` call from PowerShell (the calls are checked against stubs, and the
 output shape was recorded from gh 2.103.3 on Linux), and `sigstore-shell-cli`, which is not on
 this machine (its flags and exit codes follow 5.2 and are unconfirmed).
