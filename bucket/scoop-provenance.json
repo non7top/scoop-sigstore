@@ -12,7 +12,10 @@
             "hash": "15a38169e6d695c4e44327631443e43c493e22a100365d2ca6f6a08b35839128"
         }
     },
-    "bin": "scoop-provenance.ps1",
+    "post_install": "Copy-Item \"$dir\\scoop-provenance.ps1\" \"$scoopdir\\shims\\scoop-provenance.ps1\" -Force",
+    "uninstaller": {
+        "script": "Remove-Item \"$scoopdir\\shims\\scoop-provenance.ps1\" -Force -ErrorAction SilentlyContinue"
+    },
     "checkver": "github",
     "autoupdate": {
         "architecture": {

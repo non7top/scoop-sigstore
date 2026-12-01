@@ -20,3 +20,10 @@ if ($LASTEXITCODE -ne 0) { throw "scoop provenance ripgrep exited with $LASTEXIT
 if ($out -notmatch 'attested-by-repo' -or $out -notmatch 'signature verified by sigstore-shell-cli') {
     throw 'scoop provenance ripgrep did not report a signature verified by sigstore-shell-cli'
 }
+
+# The uninstaller removes the copy in shims, so `scoop provenance` is gone with the app.
+$shimCopy = Join-Path $env:USERPROFILE 'scoop\shims\scoop-provenance.ps1'
+if (-not (Test-Path $shimCopy)) { throw "post_install did not put $shimCopy in place" }
+scoop uninstall scoop-provenance
+if ($LASTEXITCODE -ne 0) { throw "scoop uninstall exited with $LASTEXITCODE" }
+if (Test-Path $shimCopy) { throw "the uninstaller left $shimCopy behind" }
