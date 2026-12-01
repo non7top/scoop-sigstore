@@ -395,6 +395,17 @@ Set-Routes @((Route 'api.github.com/rate_limit' (New-Resp 200 '{"resources":{"co
 $r = Run-Cmd @('status')
 Check 'status: no verifier gives exit 1 and says lookups only' ($r.Code -eq 1 -and $r.Text -match 'none available') $r.Text
 
+# The entry point as a real script: the JSON and the exit code both have to come through
+$shimFile = Join-Path (Join-Path $here '..') 'libexec/scoop-provenance.ps1'
+$pwshExe = (Get-Process -Id $PID).Path
+$env:HTTPS_PROXY = 'http://127.0.0.1:9'
+$childOut = @(& $pwshExe -NoProfile -File $shimFile status --json)
+$childCode = $LASTEXITCODE
+$env:HTTPS_PROXY = $null
+$childJson = try { ($childOut -join "`n") | ConvertFrom-Json } catch { $null }
+Check 'script run: status --json prints the report' ($childJson -and $childJson.tool.name -eq 'scoop-provenance') ($childOut -join ' ')
+Check 'script run: exit code 1 when the API is unreachable' ($childCode -eq 1) "exit $childCode"
+
 Remove-Item -Recurse -Force $tmp
 Write-Host ''
 Write-Host "$($script:pass) passed, $($script:fail) failed"
