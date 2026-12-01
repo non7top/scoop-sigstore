@@ -330,10 +330,15 @@ lookup-only without gh, since only gh release verify-asset is wired for it.
 Seen in CI, not run by us: PR 62 in the sigstore-shell repo (windows-latest, Scoop installed from the
 new bucket manifest) installed sigstore-shell-cli.exe 0.2.0 (hash check OK), ran it (it prints 0.1.0 for that
 release) and the exe verified itself (VERIFIED); that step had GITHUB_TOKEN set, so it does not show the
-no-token case on Windows. The shim itself still has not run on Windows.
+no-token case on Windows. The shim itself has run once on Windows: `scoop provenance status` on
+Windows PowerShell 5.1 (Desktop) through a real Scoop install, with no gh and no token. It found
+sigstore-shell-cli 0.4.2, reached the API (59 of 60 requests left) and reported signature checks via
+sigstore-shell-cli. It also printed two PropertyNotFoundStrict errors from Scoop's `get_config`,
+because the shim's strict mode applied inside that call; fixed by calling it with strict mode off,
+covered by a test that reproduces the error. No app has been checked on Windows yet.
 
-Not tested: Windows, Windows PowerShell 5.1, a real Scoop install (`scoop provenance` through
-`scoop.ps1`, junction `current`, `get_config` inside Scoop), a real `gh attestation verify`
+Not tested: checking an installed app on Windows (`scoop provenance <app>`, the junction `current`,
+the cached download, `sigstore-shell-cli verify` on a real file there), PowerShell 7 on Windows, a real `gh attestation verify`
 or `gh release verify-asset` call from PowerShell (the calls are checked against stubs, and the
 output shape was recorded from gh 2.103.3 on Linux), and `sigstore-shell-cli`, which is not on
 this machine (its flags and exit codes follow 5.2 and are unconfirmed).
