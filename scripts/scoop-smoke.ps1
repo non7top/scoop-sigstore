@@ -3,11 +3,13 @@ $ErrorActionPreference = 'Stop'
 
 $manifest = Get-Content (Join-Path $PSScriptRoot '..\bucket\scoop-provenance.json') -Raw | ConvertFrom-Json
 
-# Exit code 1 only means no verifier is installed yet, so it is not checked here.
-$status = (scoop provenance status --json | Out-String) | ConvertFrom-Json
-Write-Host "scoop provenance $($status.tool.version), PowerShell $($status.powershell.version) ($($status.powershell.edition))"
-if ($status.tool.version -ne $manifest.version) {
-    throw "scoop provenance says $($status.tool.version), the manifest says $($manifest.version)"
+# Exit code 1 only means no verifier is installed yet, so it is not checked here. Write-Host output
+# is on the information stream, hence *>&1.
+$statusText = (scoop provenance status *>&1 | Out-String)
+Write-Host $statusText
+if ($statusText -notmatch 'scoop-provenance (\S+) on PowerShell') { throw "no version line in the status output" }
+if ($Matches[1] -ne $manifest.version) {
+    throw "scoop provenance says $($Matches[1]), the manifest says $($manifest.version)"
 }
 
 scoop bucket add sigstore-shell https://github.com/non7top/sigstore-shell
