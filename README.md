@@ -6,7 +6,17 @@ Status: early. The offline tests pass on Linux with PowerShell 7. On Windows Pow
 
 ## Install
 
-Copy `libexec/scoop-provenance.ps1` into the `shims` folder of your Scoop root (for example `~\scoop\shims`). Scoop runs any `scoop-<name>.ps1` it finds there as `scoop <name>`.
+```
+scoop bucket add sigstore-shell https://github.com/non7top/sigstore-shell
+scoop bucket add scoop-sigstore https://github.com/non7top/scoop-sigstore
+scoop install sigstore-shell-cli scoop-provenance
+```
+
+`sigstore-shell-cli` is the verifier that needs no login. `scoop-provenance` only suggests it, because Scoop cannot install from a bucket you have not added. The manifest lists the 64bit architecture only. On Windows 10 on arm64, Scoop looks for a 32bit entry, which the manifest does not have; this is read from Scoop's source, not run.
+
+Each release carries `scoop-provenance.ps1`, `SHA256SUMS` and a cosign bundle for each, with a build attestation. Check the script with `gh attestation verify scoop-provenance.ps1 --repo non7top/scoop-sigstore`.
+
+Without Scoop's bucket mechanism, copy `libexec/scoop-provenance.ps1` into the `shims` folder of your Scoop root (for example `~\scoop\shims`). Scoop runs any `scoop-<name>.ps1` it finds there as `scoop <name>`.
 
 ## Use
 

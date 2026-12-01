@@ -341,6 +341,15 @@ refs/tags/16.0.0, commit 669cb4c, "signature verified by sigstore-shell-cli", an
 `apps\ripgrep\16.0.0\provenance.json`. So the cached download, the `current` junction and
 `sigstore-shell-cli verify` on a real file work on Windows.
 
+Packaging: this repo is also a Scoop bucket. `release.yml` attaches `scoop-provenance.ps1` and
+`SHA256SUMS` (both attested and cosign-signed) to each release; `bucket/scoop-provenance.json` installs
+the script as `bin`, so Scoop shims it as `scoop-provenance.ps1` where it finds external commands.
+The bucket workflow calls the reusable `scoop.yml` of sigstore-shell: manifest tests, an install on
+windows-latest followed by `scripts/scoop-smoke.ps1`, and the autoupdate PR. The manifest lists
+64bit only, because that autoupdate job requires exactly that architecture; Scoop's
+`Get-SupportedArchitecture` falls back to 64bit on Windows 11 arm64 and to 32bit on Windows 10
+arm64 (read in the source, not run).
+
 Not tested: PowerShell 7 on Windows, an app whose cached download is gone, `--all`, `--json` and the
 enforce policy on Windows, a real `gh attestation verify`
 or `gh release verify-asset` call from PowerShell (the calls are checked against stubs, and the
