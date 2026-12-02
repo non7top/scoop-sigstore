@@ -36,6 +36,8 @@ $script:GhHandler = { param($a) @{ ExitCode = 1; Stdout = ''; Stderr = 'no handl
 function Invoke-Gh([string[]]$GhArgs) { & $script:GhHandler $GhArgs }
 $script:SscHandler = { param($a) @{ ExitCode = 1; Stdout = ''; Stderr = 'no handler' } }
 function Invoke-Ssc([string[]]$SscArgs) { & $script:SscHandler $SscArgs }
+$script:NativeOn = $false
+function Test-NativeEnabled { return $script:NativeOn }
 function Reset-Verifiers { $script:Verifier = $null; $script:TokenResolved = $false; $script:Token = $null }
 
 $rgJson = [Text.Encoding]::UTF8.GetString((Read-Fx 'api-ripgrep.json'))
@@ -371,6 +373,120 @@ if ($msi -and (Test-Path $msi)) {
     Skip 'release verify-asset test' 'PROV_TEST_GG_MSI not set'
 }
 
+# ---- native check (built-in Sigstore verification of the attestation bundle)
+function New-RgBundle { return (($rgJson | ConvertFrom-Json).attestations[0].bundle) }
+function Edit-Char([string]$Text, [int]$Pos) {
+    $c = $Text.ToCharArray()
+    $c[$Pos] = if ($c[$Pos] -eq 'A') { 'B' } else { 'A' }
+    return (-join $c)
+}
+
+Check 'native: ECDSA support is available' (Test-NativeSupport) $script:NativeSupportWhy
+$nb = Test-NativeBundle (New-RgBundle) $RG
+Check 'native: ripgrep bundle verifies' ($nb.State -eq 'verified') $nb.Detail
+Check 'native: identity read from the verified certificate' ($nb.CertRepo -eq 'BurntSushi/ripgrep' -and $nb.Commit -eq '669cb4c755db20b26c3af3d923c042ae224c7496' -and $nb.Ref -eq 'refs/tags/16.0.0') ($nb | Out-String)
+Check 'native: signing time is the logged time' ($nb.SignedAt -eq '2026-11-22T22:56:46Z') $nb.SignedAt
+$bad = Test-NativeBundle (New-RgBundle) $GG
+Check 'native: statement for another digest fails' ($bad.State -eq 'failed' -and $bad.Detail -like '*does not name this sha256*') ($bad | Out-String)
+
+$x = New-RgBundle; $x.dsseEnvelope.payload = Edit-Char $x.dsseEnvelope.payload 40
+$t = Test-NativeBundle $x $RG
+Check 'native: changed payload fails' ($t.State -eq 'failed') ($t | Out-String)
+$x = New-RgBundle; $x.dsseEnvelope.signatures[0].sig = Edit-Char $x.dsseEnvelope.signatures[0].sig 30
+$t = Test-NativeBundle $x $RG
+Check 'native: changed envelope signature fails' ($t.State -eq 'failed') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp = Edit-Char $x.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp 30
+$t = Test-NativeBundle $x $RG
+Check 'native: changed signed entry timestamp fails' ($t.State -eq 'failed' -and $t.Detail -like '*signed entry timestamp*') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].integratedTime = [string]([long]$x.verificationMaterial.tlogEntries[0].integratedTime + 1)
+$t = Test-NativeBundle $x $RG
+Check 'native: changed integrated time fails' ($t.State -eq 'failed') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].canonicalizedBody = Edit-Char $x.verificationMaterial.tlogEntries[0].canonicalizedBody 60
+$t = Test-NativeBundle $x $RG
+Check 'native: changed log entry body fails' ($t.State -eq 'failed') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].inclusionProof.rootHash = Edit-Char $x.verificationMaterial.tlogEntries[0].inclusionProof.rootHash 10
+$t = Test-NativeBundle $x $RG
+Check 'native: changed inclusion proof root fails' ($t.State -eq 'failed' -and $t.Detail -like '*inclusion proof*') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].inclusionProof.hashes[3] = Edit-Char $x.verificationMaterial.tlogEntries[0].inclusionProof.hashes[3] 10
+$t = Test-NativeBundle $x $RG
+Check 'native: changed inclusion proof path fails' ($t.State -eq 'failed') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].inclusionProof.checkpoint.envelope = $x.verificationMaterial.tlogEntries[0].inclusionProof.checkpoint.envelope.Replace('rekor.sigstore.dev - ', 'rekor.sigstore.dev - 9')
+$t = Test-NativeBundle $x $RG
+Check 'native: changed checkpoint fails' ($t.State -eq 'failed') ($t | Out-String)
+$other = [Text.Encoding]::UTF8.GetString((Expand-Snappy (Read-Fx 'bundle-1.sn'))) | ConvertFrom-Json
+$x = New-RgBundle; $x.verificationMaterial.certificate.rawBytes = $other.verificationMaterial.certificate.rawBytes
+$t = Test-NativeBundle $x $RG
+Check 'native: another valid certificate fails' ($t.State -eq 'failed') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].logId.keyId = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+$t = Test-NativeBundle $x $RG
+Check 'native: unknown log key is unavailable, not failed' ($t.State -eq 'unavailable' -and $t.Detail -like '*log key*') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries = @()
+$t = Test-NativeBundle $x $RG
+Check 'native: no log entry is unavailable' ($t.State -eq 'unavailable') ($t | Out-String)
+$x = New-RgBundle; $x.verificationMaterial.tlogEntries[0].inclusionPromise = $null
+$t = Test-NativeBundle $x $RG
+Check 'native: no signed entry timestamp is unavailable' ($t.State -eq 'unavailable') ($t | Out-String)
+$x = New-RgBundle; $x.PSObject.Properties.Remove('dsseEnvelope')
+Check 'native: message-signature bundle is unavailable' ((Test-NativeBundle $x $RG).State -eq 'unavailable')
+
+$gb = [Text.Encoding]::UTF8.GetString((Expand-Snappy (Read-Fx 'bundle.sn'))) | ConvertFrom-Json
+$t = Test-NativeBundle $gb $GH
+Check 'native: GitHub release attestation (not a built-in root) is unavailable, not failed' ($t.State -eq 'unavailable') ($t | Out-String)
+$t = Test-NativeBundle $other $GH
+Check 'native: second real bundle (cli/cli provenance) verifies' ($t.State -eq 'verified' -and $t.CertRepo -eq 'cli/cli') ($t | Out-String)
+
+$savedFulcio = $script:NativeTrust.Fulcio
+$script:NativeTrust.Fulcio = @()
+$t = Test-NativeBundle (New-RgBundle) $RG
+Check 'native: no built-in CA is unavailable' ($t.State -eq 'unavailable' -and $t.Detail -like '*Fulcio root*') ($t | Out-String)
+$script:NativeTrust.Fulcio = $savedFulcio
+$leafCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (,[Convert]::FromBase64String((New-RgBundle).verificationMaterial.certificate.rawBytes))
+$at = [DateTimeOffset]::Parse('2026-11-22T22:56:46Z')
+Check 'native: chain ok' ((Test-FulcioChain $leafCert $at).State -eq 'ok')
+Check 'native: chain before any built-in CA existed is unavailable' ((Test-FulcioChain $leafCert ([DateTimeOffset]::Parse('2020-01-01T00:00:00Z'))).State -eq 'unavailable')
+$der = [byte[]]$leafCert.RawData
+$der[$der.Length - 1] = $der[$der.Length - 1] -bxor 1
+$forged = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (,$der)
+$t = Test-FulcioChain $forged $at
+Check 'native: certificate with a changed CA signature fails' ($t.State -eq 'failed') ($t | Out-String)
+Check 'native: leaf is not valid after its 10 minutes' (-not (Test-CertValidAt $leafCert ([DateTimeOffset]::Parse('2026-11-22T23:07:00Z'))))
+Check 'native: leaf checks pass' ($null -eq (Get-LeafProblem $leafCert)) (Get-LeafProblem $leafCert)
+
+Check 'native: DER integer to P1363 pads and strips' ((ConvertFrom-DerSignature ([byte[]](0x30, 6, 2, 1, 5, 2, 1, 7)) 4) -join ',' -eq '0,0,0,5,0,0,0,7')
+Check 'native: built-in Rekor key id matches its key' ([Convert]::ToBase64String((Get-HashBytes 'sha256' ([Convert]::FromBase64String($script:NativeTrust.Rekor[0].Spki)))) -ceq $script:NativeTrust.Rekor[0].KeyId)
+
+$ix = Invoke-NativeVerification @((New-RgBundle)) $RG 'someone/else'
+Check 'native: verified bundle for another repo is not accepted' ($ix.State -eq 'unavailable' -and $ix.Detail -like '*expected someone/else*') ($ix | Out-String)
+Check 'native: no bundles is unavailable' ((Invoke-NativeVerification @() $RG 'BurntSushi/ripgrep').State -eq 'unavailable')
+$good = Invoke-NativeVerification @($x, (New-RgBundle)) $RG 'BurntSushi/ripgrep'
+Check 'native: one good bundle among others is enough' ($good.State -eq 'verified')
+
+# whole command with the native check on, no gh and no sigstore-shell-cli
+$script:NativeOn = $true
+Reset-Verifiers
+Set-Routes $ripgrepRoutes
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+Check 'native run: verified by the native check, exit 0 under enforce' ($r.Code -eq 0 -and $r.Text -match 'signature verified by native PowerShell check for the manifest digest, file not hashed here') $r.Text
+Check 'native run: no lookup-only warning' ($r.Text -notmatch 'no verifier found|signature not verified') $r.Text
+$r = Run-Cmd @('ripgrep', '--json')
+$jj = $r.Text | ConvertFrom-Json
+Check 'native run: receipt says verified, native, file not checked' ($jj.files[0].verified -eq $true -and $jj.files[0].backend -eq 'native PowerShell check' -and $jj.files[0].file_checked -eq $false -and $jj.files[0].signed_at -eq '2026-11-22T22:56:46Z') $r.Text
+Remove-Item (Join-Path $vdir 'provenance.json') -ErrorAction SilentlyContinue
+
+$tamper = ($rgJson | ConvertFrom-Json)
+$tamper.attestations[0].bundle.dsseEnvelope.signatures[0].sig = Edit-Char $tamper.attestations[0].bundle.dsseEnvelope.signatures[0].sig 30
+Set-Routes @(Route "repos/BurntSushi/ripgrep/attestations/sha256:$RG" (New-Resp 200 ($tamper | ConvertTo-Json -Depth 20)))
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+Check 'native run: tampered bundle is verification-failed, exit 2' ($r.Code -eq 2 -and $r.Text -match 'verification-failed' -and $r.Text -match 'native check failed') $r.Text
+
+$script:NativeTrust.Fulcio = @()
+Set-Routes $ripgrepRoutes
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+Check 'native run: unknown root keeps the lookup verdict, says why, enforce exits 2' ($r.Code -eq 2 -and $r.Text -match 'attested-by-repo' -and $r.Text -match 'native check could not verify it' -and $r.Text -match 'signature not verified') $r.Text
+$script:NativeTrust.Fulcio = $savedFulcio
+$script:NativeOn = $false
+Reset-Verifiers
+
 # ---- status
 function gh { }
 $script:GhHandler = { param($a) if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'gh version 0.0-test'; Stderr = '' } }; return @{ ExitCode = 0; Stdout = 'ok'; Stderr = '' } }
@@ -393,7 +509,15 @@ $script:GhHandler = { param($a) @{ ExitCode = 1; Stdout = ''; Stderr = 'no handl
 Reset-Verifiers
 Set-Routes @((Route 'api.github.com/rate_limit' (New-Resp 200 '{"resources":{"core":{"limit":60,"remaining":59}}}')))
 $r = Run-Cmd @('status')
-Check 'status: no verifier gives exit 1 and says lookups only' ($r.Code -eq 1 -and $r.Text -match 'none available') $r.Text
+Check 'status: no verifier gives exit 1 and says lookups only' ($r.Code -eq 1 -and $r.Text -match 'none available' -and $r.Text -match 'native check\s+off') $r.Text
+$script:NativeOn = $true
+Reset-Verifiers
+$r = Run-Cmd @('status')
+Check 'status: native check counts as a verifier, exit 0' ($r.Code -eq 0 -and $r.Text -match 'native check\s+built in' -and $r.Text -match 'signature checks via native PowerShell check') $r.Text
+$sj = (Run-Cmd @('status', '--json')).Text | ConvertFrom-Json
+Check 'status: --json native_check' ($sj.native_check.enabled -eq $true -and $sj.native_check.usable -eq $true -and $sj.signature_verification -eq 'native PowerShell check') ($sj | ConvertTo-Json -Depth 4)
+$script:NativeOn = $false
+Reset-Verifiers
 
 # The entry point as a real script: the JSON and the exit code both have to come through
 $shimFile = Join-Path (Join-Path $here '..') 'libexec/scoop-provenance.ps1'

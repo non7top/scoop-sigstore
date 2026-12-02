@@ -2,7 +2,7 @@
 
 `scoop provenance <app>` checks which GitHub repo built the files an installed Scoop app was downloaded from. It uses the Sigstore build attestations that publishers already create on GitHub, so it needs no change by publishers and no change to Scoop.
 
-Status: early. The offline tests pass on Linux with PowerShell 7. On Windows PowerShell 5.1 with a real Scoop install, `scoop provenance status` and `scoop provenance ripgrep` (verified by `sigstore-shell-cli`, no token, no `gh`) have each run once. Other apps, `gh` as the verifier, PowerShell 7 and the policy settings have not been run on Windows.
+Status: early. The offline tests pass on Linux with PowerShell 7. On Windows PowerShell 5.1 with a real Scoop install, `scoop provenance status` and `scoop provenance ripgrep` (verified by `sigstore-shell-cli`, no token, no `gh`) have each run once. The built-in check has run only on Linux with PowerShell 7, not on Windows. Other apps, `gh` as the verifier, PowerShell 7 and the policy settings have not been run on Windows.
 
 ## Install
 
@@ -27,13 +27,26 @@ scoop provenance status [--json]
 
 For each file in the app's manifest it looks up the attestation by the manifest's sha256 digest, reads the repo from the signing certificate, and compares it with the repo in the download URL. Verdicts: `attested-by-repo`, `release-attestation-only`, `not-attested`, `mismatch`, `verification-failed`, `error`, `not-applicable`.
 
-A lookup by digest alone does not verify a signature. The signature is verified only when the download is still in the Scoop cache and a verifier ran on it. The result then says `verified`. Without a cached file the output says "lookup by digest, signature not verified".
+A lookup by digest alone does not verify a signature. The signature is verified by a verifier, and the result then says `verified`. Without any verifier the output says "lookup by digest, signature not verified".
 
 Verifiers, tried in this order:
-- `sigstore-shell-cli` (https://github.com/non7top/sigstore-shell), which needs no login. If it could not check the file and `gh` is logged in, `gh attestation verify` runs next.
-- `gh attestation verify`, which needs `gh auth login`.
+- `sigstore-shell-cli` (https://github.com/non7top/sigstore-shell), which needs no login. It runs only on a download that is still in the Scoop cache. If it could not check the file and `gh` is logged in, `gh attestation verify` runs next.
+- `gh attestation verify`, which needs `gh auth login` and also needs the cached file.
+- The built-in PowerShell check, which needs nothing installed and no cached file. It runs when the two above did not verify the file or are not there.
 
-`scoop provenance status` reports which tools are found, where the API token comes from, and the GitHub API rate limit. It also runs without Scoop.
+### Built-in check
+
+It verifies the attestation bundle that GitHub returned, in PowerShell and .NET only: the Fulcio certificate chain, the Rekor signed entry timestamp (and the inclusion proof and checkpoint when the bundle has them), the DSSE signature, that the signed statement is SLSA build provenance naming the manifest sha256, and that the certificate was issued to GitHub Actions. The repo comes from the verified certificate.
+
+What it does not do:
+- The Sigstore root keys are built into the script, not fetched through TUF. After a Sigstore root change an old script says "could not verify it", which keeps the lookup verdict and fails `enforce`; it never says `verified` on stale roots. Update the script to refresh them.
+- Without the cached file it checks that the signature is genuine for the manifest sha256, not the file bytes (Scoop checked those against the manifest hash when it downloaded). The output and the receipt (`file_checked`) say so.
+- It does not check the certificate transparency SCT, RFC 3161 timestamps or Rekor v2 entries, and not GitHub's own release attestations. Bundles that need those are reported as not verifiable here, not as failed.
+- It needs .NET Framework 4.7 or later on Windows PowerShell 5.1 (not run there yet).
+
+`scoop config provenance_native false` turns it off.
+
+`scoop provenance status` reports which tools are found, whether the built-in check is usable, where the API token comes from, and the GitHub API rate limit. It also runs without Scoop.
 
 ## Policy
 
@@ -46,7 +59,7 @@ make test     # offline, in a throwaway PowerShell container
 make smoke    # live GitHub API calls, unauthenticated
 ```
 
-`make test` runs 81 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads, 98 in all.
+`make test` runs 119 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
 
 ## Audit and plan
 
