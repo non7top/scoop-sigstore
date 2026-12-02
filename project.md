@@ -341,6 +341,20 @@ refs/tags/16.0.0, commit 669cb4c, "signature verified by sigstore-shell-cli", an
 `apps\ripgrep\16.0.0\provenance.json`. So the cached download, the `current` junction and
 `sigstore-shell-cli verify` on a real file work on Windows.
 
+Packaging: this repo is also a Scoop bucket. `release.yml` attaches `scoop-provenance.ps1` and
+`SHA256SUMS` (both attested and cosign-signed) to each release; `bucket/scoop-provenance.json` copies
+the script into Scoop's `shims` folder in `post_install` and removes it in the uninstaller. A `bin` entry
+does not work: for a .ps1 it writes a shim whose `$path` line uses `$PSScriptRoot`, and Scoop's
+`command_path` evaluates that line in a script block where `$PSScriptRoot` is empty (CI failed with
+"Cannot bind argument to parameter 'Path' because it is an empty string"; the same error reproduces
+in a PowerShell 7 container, while an absolute `$path` line works). The copy also means that Scoop
+finds it only in the user's `shims`, not in a global one.
+The bucket workflow calls the reusable `scoop.yml` of sigstore-shell: manifest tests, an install on
+windows-latest followed by `scripts/scoop-smoke.ps1`, and the autoupdate PR. The manifest lists
+64bit only, because that autoupdate job requires exactly that architecture; Scoop's
+`Get-SupportedArchitecture` falls back to 64bit on Windows 11 arm64 and to 32bit on Windows 10
+arm64 (read in the source, not run).
+
 Not tested: PowerShell 7 on Windows, an app whose cached download is gone, `--all`, `--json` and the
 enforce policy on Windows, a real `gh attestation verify`
 or `gh release verify-asset` call from PowerShell (the calls are checked against stubs, and the

@@ -1,1 +1,3 @@
 tests/fixtures/* -text whitespace=cr-at-eol
+# Scoop's own file tests require CRLF in bucket manifests.
+bucket/*.json text eol=crlf
