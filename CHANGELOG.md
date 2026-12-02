@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.0](https://github.com/non7top/scoop-sigstore/compare/v0.1.0...v0.2.0) (2026-12-02)
+
+
+### Features
+
+* **scoop:** add the scoop-provenance manifest ([a62bb3e](https://github.com/non7top/scoop-sigstore/commit/a62bb3ec52a52fb2eb1de47c2b7e9595b285539c))
+* **scoop:** add the scoop-provenance manifest and bucket workflow ([3c69e39](https://github.com/non7top/scoop-sigstore/commit/3c69e39cfe9b983244ba4d42fe78750b99ac3024))
+
+
+### Bug Fixes
+
+* **provenance:** print the --json output and keep the exit code ([10dda06](https://github.com/non7top/scoop-sigstore/commit/10dda063231a238623f82577578de7f97d77f2f0))
+* **provenance:** print the --json output and keep the exit code when run as a script ([55e73c1](https://github.com/non7top/scoop-sigstore/commit/55e73c177082f783a2b5d70d2bfe9a3136b02ae1))
+* **scoop:** copy the script into shims instead of a bin shim ([861abb7](https://github.com/non7top/scoop-sigstore/commit/861abb7a7d15bb67c79e042698e1d70852e2c5c2))
+
 ## 0.1.0 (2026-12-01)
 
 
