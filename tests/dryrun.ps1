@@ -194,7 +194,7 @@ Reset-Verifiers
 
 $r = Run-Cmd @('ripgrep')
 Check 'run: exit 0 under default policy off' ($r.Code -eq 0) $r.Text
-Check 'run: prints the verdict and repo' ($r.Text -match 'attested-by-repo\s+BurntSushi/ripgrep') $r.Text
+Check 'run: prints the verdict and repo' ($r.Text -match 'attested-by-repo' -and $r.Text -match 'built by\s+BurntSushi/ripgrep') $r.Text
 Check 'run: says lookup only when nothing verified the signature' ($r.Text -match 'signature not verified') $r.Text
 Check 'run: says no verifier was found' ($r.Text -match 'no verifier found') $r.Text
 $rc = Join-Path $vdir 'provenance.json'
@@ -284,7 +284,7 @@ if ($zip -and (Test-Path $zip)) {
     $r = Run-Cmd @('ripgrep', '--no-receipt')
     $call = @($script:GhCalls | Where-Object { $_[0] -eq 'attestation' })[0]
     Check 'gh backend: called with the cached file and the URL repo' ($call -and $call[1] -eq 'verify' -and $call[2] -like '*ripgrep#16.0.0#abc1234.zip' -and $call[3] -eq '--repo' -and $call[4] -eq 'BurntSushi/ripgrep') ($call -join ' ')
-    Check 'gh backend: verified, from the verified certificate' ($r.Text -match 'signature verified by gh attestation verify' -and $r.Text -match 'commit 669cb4c') $r.Text
+    Check 'gh backend: verified, from the verified certificate' ($r.Text -match 'signature verified by gh attestation verify' -and $r.Text -match 'commit\s+669cb4c') $r.Text
     $savedGh = $env:GH_TOKEN; $savedGithub = $env:GITHUB_TOKEN; $env:GH_TOKEN = $null; $env:GITHUB_TOKEN = $null
     Reset-Verifiers
     Check 'API token comes from gh auth token when no env token is set' ((Get-ApiToken) -eq 'ghp_faketoken')
@@ -357,7 +357,7 @@ Set-Routes @(Route "repos/gulbanana/gg/attestations/sha256:$GG" (New-Resp 200 $g
 $script:GhLogin = 0
 Reset-Verifiers
 $r = Run-Cmd @('gg', '--no-receipt')
-Check 'release-only: verdict printed without a file' ($r.Text -match 'release-attestation-only\s+gulbanana/gg') $r.Text
+Check 'release-only: verdict printed without a file' ($r.Text -match 'release-attestation-only' -and $r.Text -match '(built by|URL repo)\s+gulbanana/gg') $r.Text
 $msi = $env:PROV_TEST_GG_MSI
 if ($msi -and (Test-Path $msi)) {
     Copy-Item $msi (Join-Path $cache 'gg#0.46.0#abc1234.msi')

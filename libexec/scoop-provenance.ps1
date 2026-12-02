@@ -602,6 +602,16 @@ function Get-PolicyFailures($Results, [string]$Policy, [bool]$Strict, [bool]$Req
     return @($bad)
 }
 
+$script:VerdictMeaning = @{
+    'attested-by-repo'         = 'built by the repo named in the download URL'
+    'release-attestation-only' = 'GitHub release attestation only, no build provenance'
+    'not-attested'             = 'no attestation found for this file'
+    'mismatch'                 = 'built by a different repo than the URL names'
+    'verification-failed'      = 'the attestation did not verify'
+    'error'                    = 'could not check'
+    'not-applicable'           = 'not a GitHub release download'
+}
+
 function Write-Result($R) {
     $color = switch ($R.verdict) {
         'attested-by-repo' { 'Green' }
@@ -610,15 +620,29 @@ function Write-Result($R) {
         'not-applicable' { 'DarkGray' }
         default { 'Red' }
     }
-    $repo = if ($R.repo) { $R.repo } else { '-' }
-    Write-Prov ("  {0,-26} {1}  {2}  [{3}]" -f $R.verdict, $repo, $R.asset, $R.architecture) $color
-    $how = if ($R.verified) { "signature verified by $($R.backend)" } elseif ($R.verdict -in 'attested-by-repo', 'release-attestation-only', 'mismatch') { 'lookup by digest, signature not verified' } else { $null }
-    $bits = @()
-    if ($R.workflow) { $bits += "workflow $($R.workflow)" }
-    if ($R.commit) { $bits += "commit $($R.commit.Substring(0, [Math]::Min(7, $R.commit.Length)))" }
-    if ($how) { $bits += $how }
-    if ($bits.Count -gt 0) { Write-Prov ('      ' + ($bits -join '; ')) }
-    if ($R.detail) { Write-Prov ('      ' + $R.detail) }
+    $meaning = $script:VerdictMeaning[[string]$R.verdict]
+    Write-Prov ''
+    Write-Prov $(if ($meaning) { "$($R.verdict): $meaning" } else { [string]$R.verdict }) $color
+    $name = if ($R.asset) { $R.asset } else { $R.url }
+    Write-Prov ("  file       {0} [{1}]" -f $name, $R.architecture)
+    $urlRepo = if ($R.repo) { [string]$R.repo } else { $null }
+    $certRepo = if ($R.certificate_repo) { [string]$R.certificate_repo } else { $null }
+    if ($certRepo -and $urlRepo -and $certRepo.ToLowerInvariant() -eq $urlRepo.ToLowerInvariant()) {
+        Write-Prov "  built by   $certRepo (the repo in the URL)"
+    } else {
+        if ($urlRepo) { Write-Prov "  URL repo   $urlRepo" }
+        if ($certRepo) { Write-Prov "  built by   $certRepo" }
+    }
+    if ($R.workflow) {
+        $wf = [string]$R.workflow
+        if ($wf -match '^https://github\.com/[^/]+/[^/]+/(\.github/workflows/[^@]+)@(.+)$') { $wf = "$($Matches[1]) @ $($Matches[2])" }
+        Write-Prov "  workflow   $wf"
+    }
+    if ($R.commit) { Write-Prov "  commit     $($R.commit.Substring(0, [Math]::Min(7, $R.commit.Length)))" }
+    if ($R.signed_at) { Write-Prov "  signed at  $($R.signed_at)" }
+    if ($R.verified) { Write-Prov "  status     signature verified by $($R.backend)" }
+    elseif ($R.verdict -in 'attested-by-repo', 'release-attestation-only', 'mismatch') { Write-Prov '  status     lookup by digest only, signature not verified' }
+    if ($R.detail) { Write-Prov "  note       $($R.detail)" }
 }
 
 function Get-InstalledArchitecture([string]$VersionDir) {
@@ -780,7 +804,7 @@ function Invoke-Provenance($Argv) {
     if ($o.Json) {
         $receipt | ConvertTo-Json -Depth 8
     } else {
-        Write-Prov "Provenance of $($o.App) $version (policy: $policy)"
+        Write-Prov "Provenance of $($o.App) $version (policy: $policy)" 'Cyan'
         if ($state.Gh -and -not $state.GhLoggedIn -and -not $state.Ssc) {
             Write-Prov '  note: gh is installed but not logged in, so signatures are not verified. Run: gh auth login' 'Yellow'
         } elseif (-not $state.Gh -and -not $state.Ssc) {
@@ -793,7 +817,7 @@ function Invoke-Provenance($Argv) {
         $path = Join-Path $versionDir 'provenance.json'
         try {
             [System.IO.File]::WriteAllText($path, ($receipt | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding $false))
-            if (-not $o.Json) { Write-Prov "  receipt: $path" 'DarkGray' }
+            if (-not $o.Json) { Write-Prov ''; Write-Prov "Receipt: $path" 'DarkGray' }
         } catch {
             Write-Prov "  could not write the receipt: $($_.Exception.Message)" 'Yellow'
         }
