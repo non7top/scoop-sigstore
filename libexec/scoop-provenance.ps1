@@ -807,5 +807,7 @@ function Invoke-Provenance($Argv) {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    exit (Invoke-Provenance $args)
+    $out = @(Invoke-Provenance $args)
+    for ($i = 0; $i -lt $out.Count - 1; $i++) { $out[$i] }
+    exit $(if ($out.Count -gt 0) { [int]$out[$out.Count - 1] } else { 0 })
 }

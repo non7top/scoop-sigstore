@@ -313,14 +313,18 @@ inside Scoop; standalone it reads just the first file); install info is `scoop-i
 with `architecture`, `url`, `bucket`; the cache file is `<app>#<version>#<7 hex of the URL's
 sha256><ext>`, which the shim does not rely on (it matches by content hash).
 
-Tested: 79 offline checks, 96 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
+Tested: 81 offline checks, 98 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
 checks need `PROV_TEST_DATA`, see the Makefile) and live runs
 (`make smoke`, `tests/smoke.ps1`) in a throwaway container with PowerShell 7.4.2 on
 Ubuntu 22.04, HTTP and gh replaced by recorded real responses in `tests/fixtures`. The
 checks cover verdicts, mismatch, rename, 404, 403, 500, pagination, bundle_url, policy and
 exit codes, receipt content, and the backend choice. The live runs gave attested-by-repo for
 ripgrep and gh, release-attestation-only for gg, not-applicable for a non-GitHub URL, all as
-lookups without a verifier. The container tests caught one real bug (a signing time printed
+lookups without a verifier. A Windows CI run found that `--json` printed nothing and the exit code was 0 when the file runs as a
+script: `exit (Invoke-Provenance $args)` swallowed the pipeline output, because the function returns
+its output and the exit code together. The entry point now prints all but the last item and exits with
+the last; a test runs the file as a child process.
+The container tests caught one real bug (a signing time printed
 in the local date format), now fixed and covered.
 Also run once with the Linux build in the sigstore-shell repo's dist folder (sigstore-shell-cli 0.1.0, no token,
 no gh login) on the cached ripgrep 16.0.0 zip: verdict attested-by-repo, "signature verified by
