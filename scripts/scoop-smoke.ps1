@@ -20,8 +20,24 @@ $out = (scoop provenance ripgrep *>&1 | Out-String)
 $code = $LASTEXITCODE
 Write-Host $out
 if ($code -ne 0) { throw "scoop provenance ripgrep exited with $code" }
-if ($out -notmatch 'attested-by-repo' -or $out -notmatch 'signature verified by sigstore-shell-cli') {
-    throw 'scoop provenance ripgrep did not report a signature verified by sigstore-shell-cli'
+if ($out -notmatch 'attested-by-repo' -or $out -notmatch 'signature verified by') {
+    throw 'scoop provenance ripgrep did not report a verified signature'
+}
+
+# Versions with a verifier row in status take --verifier. sigstore-shell-cli must verify; the native
+# check is only reported, so a problem there does not block the manifest update.
+if ($statusText -match '(?m)^\s+verifier\s') {
+    $viaSsc = (scoop provenance ripgrep --verifier sigstore-shell-cli *>&1 | Out-String)
+    $code = $LASTEXITCODE
+    Write-Host $viaSsc
+    if ($code -ne 0 -or $viaSsc -notmatch 'signature verified by sigstore-shell-cli') {
+        throw 'scoop provenance ripgrep --verifier sigstore-shell-cli did not report a signature verified by sigstore-shell-cli'
+    }
+    $viaNative = (scoop provenance ripgrep --verifier native *>&1 | Out-String)
+    Write-Host $viaNative
+    if ($viaNative -notmatch 'signature verified by native PowerShell check') {
+        Write-Host '::warning::the native check did not verify ripgrep on this runner'
+    }
 }
 
 # The uninstaller removes the copy in shims, so `scoop provenance` is gone with the app.
