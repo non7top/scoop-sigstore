@@ -116,6 +116,15 @@ Each GitHub release file costs one request to `api.github.com` (the attestation 
 
 `check-file` checks a file that is not an installed app yet. It looks the `--sha256` up for the GitHub repo in `--url` and prints one line, for example `provenance: built by BurntSushi/ripgrep, signature verified by native PowerShell check`. `--json` prints the result object instead. The exit code is 2 under `enforce` when the file fails, 1 for missing options, and 0 otherwise. A download hook in Scoop is meant to call it right after Scoop's own hash check.
 
+### Bundle files shipped with a release
+
+If the publisher ships the Sigstore bundle next to the asset, the check downloads it from the release page and verifies it with the built-in check. That is a plain download from github.com and not a request to `api.github.com`, so it does not use the API limit. The names looked for are `<asset>.sigstore.json`, `<asset>.sigstore` and `<asset>.cosign.bundle`. Examples: the `.cosign.bundle` files of sigstore-shell and of this repo, and the `.sigstore` file of apt-cosign.
+
+- It checks the same things as for a GitHub attestation: the certificate chain, the log entry, the signature over the file's digest, and that the certificate was issued to GitHub Actions for the repository in the download URL. The result says `(release bundle)` after the verifier name.
+- A bundle that fails verification is `verification-failed`. One that cannot be judged (unknown root, another repository, another kind of bundle) is skipped with a note, and the GitHub attestation lookup runs as before.
+- Publishers add it to a release workflow with `cosign sign-blob --yes --bundle "$file.sigstore.json" "$file"` and upload the file.
+- `scoop config provenance_release_bundles false` turns the lookup off. `check-file --bundle <path or url>` verifies the bundle you name instead of looking for one. It is used with the default verifier and with `native`.
+
 ## Policy
 
 `scoop config provenance off|warn|enforce` (default `off`). The command always runs when called by hand. The policy only decides the exit code: 2 under `enforce` when a file is a mismatch, verification-failed, or attested but not checked by any verifier. `provenance_strict` makes lookup errors fail under `enforce`. `provenance_require` makes files without an attestation by the repo fail under `enforce`.

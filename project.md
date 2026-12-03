@@ -365,6 +365,11 @@ the 119 offline checks in the container (PowerShell 7 on Linux), including the r
 and changes to each signed part; not run on Windows PowerShell 5.1, where .NET Framework 4.7 is needed for
 `ECDsa.Create(ECParameters)`.
 
+Bundle files: the built-in check also verifies a message-signature bundle (cosign sign-blob, a
+hashedrekord log entry) that the publisher ships as <asset>.sigstore.json, .sigstore or .cosign.bundle.
+Such a download comes from github.com and is not an API request, so it does not use the 60 an hour.
+The two real bundles in tests/fixtures (this repo's v0.3.0 script and apt-cosign 0.8.2) verify.
+
 Packaging: this repo is also a Scoop bucket. `release.yml` attaches `scoop-provenance.ps1` and
 `SHA256SUMS` (both attested and cosign-signed) to each release; `bucket/scoop-provenance.json` copies
 the script into Scoop's `shims` folder in `post_install` and removes it in the uninstaller. A `bin` entry
