@@ -1,0 +1,77 @@
+name: scoop-hook-e2e
+
+# Scoop's own tests for the fork branch with the download hook, then real installs with
+# provenance set to enforce, using the scoop-provenance.ps1 of this checkout. The fork branch is
+# a prototype for discussion; this workflow only reads it.
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - 'libexec/scoop-provenance.ps1'
+      - 'scripts/scoop-hook-e2e.ps1'
+      - '.github/workflows/scoop-hook-e2e.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hook:
+    name: Scoop hook (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      FORK_REPO: non7top/Scoop
+      FORK_REF: feat/provenance-hook
+      # Read by scoop provenance for the API; gh does not read it, so it stays logged out.
+      SCOOP_GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check out the Scoop prototype
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.FORK_REPO }}
+          ref: ${{ env.FORK_REF }}
+          path: scoop_fork
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Install and cache test dependencies
+        uses: potatoqualitee/psmodulecache@9e4b63833c22c1768d648e115a9c849afdda22a5 # v6.3
+        with:
+          modules-to-cache: PSScriptAnalyzer, BuildHelpers, Pester
+          shell: ${{ matrix.shell }}
+
+      # Scoop's changed-file logic looks at one commit; the prototype has a feature and a test commit.
+      - name: Squash the prototype's commits on the runner, for the changed-file check only
+        working-directory: scoop_fork
+        run: |
+          git config user.name runner
+          git config user.email runner@example.invalid
+          git reset --soft HEAD~2
+          git commit -m 'feat(download): check provenance after the hash check'
+
+      - name: Scoop's tests for the prototype
+        working-directory: scoop_fork
+        # BuildHelpers diffs GITHUB_SHA, which is a commit of this repository, not of the checkout.
+        run: |
+          $env:GITHUB_SHA = (git rev-parse HEAD)
+          ./test/bin/test.ps1
+
+      # Pinned to a commit of ScoopInstaller/Install; -RunAsAdmin because the runner is elevated.
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          $script = Invoke-RestMethod 'https://raw.githubusercontent.com/ScoopInstaller/Install/1e2f334083d609986d8c8bc9e31ae8e87c39fab4/install.ps1'
+          & ([scriptblock]::Create($script)) -RunAsAdmin
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:USERPROFILE 'scoop\shims') -Encoding utf8
+
+      - name: Installs with the hook
+        run: ./scripts/scoop-hook-e2e.ps1 -ForkDir "$env:GITHUB_WORKSPACE\scoop_fork" -Shim "$env:GITHUB_WORKSPACE\libexec\scoop-provenance.ps1"
