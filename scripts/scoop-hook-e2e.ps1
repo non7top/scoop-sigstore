@@ -46,7 +46,13 @@ if ($r.Text -notmatch 'provenance: no attestation found') { throw '7zip: no not-
 if (-not (Test-Path (Join-Path $scoopRoot 'apps\7zip\current'))) { throw '7zip was not installed' }
 Write-Host '== ok: a download without an attestation installs'
 
-# 6. off: nothing is printed
+# 6. enforce: a release that ships its Sigstore bundle is verified from that file, with no API lookup
+$null = Invoke-Scoop @('bucket', 'add', 'sigstore-shell', 'https://github.com/non7top/sigstore-shell')
+$r = Invoke-Scoop @('install', 'sigstore-shell-cli')
+if ($r.Text -notmatch 'provenance: built by non7top/sigstore-shell, signature verified by native PowerShell check \(release bundle\)') { throw 'sigstore-shell-cli: not verified from its release bundle' }
+Write-Host '== ok: a release bundle is found next to the download and verified'
+
+# 7. off: nothing is printed
 $null = Invoke-Scoop @('uninstall', '7zip')
 $null = Invoke-Scoop @('config', 'provenance', 'off')
 $r = Invoke-Scoop @('install', '7zip')
