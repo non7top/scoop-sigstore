@@ -13,6 +13,9 @@
 #                      Overrides the 'provenance_verifier' config value. A named verifier is the only
 #                      one used; if it cannot run, the file stays unverified.
 #
+# 'check-file <file> --url <url> --sha256 <hash>' checks one downloaded file and prints one line; it is
+# what a download hook in Scoop calls. Exit 2 under 'enforce' when the file fails.
+#
 # 'status' reports PowerShell, gh, sigstore-shell-cli, the API token and rate limit; exit 0 when a
 # verifier is ready and the GitHub API answers, 1 otherwise. The file also runs without scoop.
 #
@@ -111,7 +114,7 @@ function Get-CacheDir([string]$ScoopRoot) {
 }
 
 function Read-Args($Argv) {
-    $o = @{ App = $null; Global = $false; All = $false; Json = $false; NoReceipt = $false; Policy = $null; Verifier = $null; Help = $false; Bad = $null }
+    $o = @{ App = $null; File = $null; Url = $null; Sha256 = $null; Global = $false; All = $false; Json = $false; NoReceipt = $false; Policy = $null; Verifier = $null; Help = $false; Bad = $null }
     $list = @($Argv)
     for ($i = 0; $i -lt $list.Count; $i++) {
         $a = [string]$list[$i]
@@ -123,10 +126,14 @@ function Read-Args($Argv) {
             '^(-h|--help|/\?)$' { $o.Help = $true; break }
             '^--verifier=(.*)$' { $o.Verifier = $Matches[1]; break }
             '^--verifier$' { if ($i + 1 -lt $list.Count) { $i++; $o.Verifier = [string]$list[$i] } else { $o.Bad = '--verifier needs a value' }; break }
+            '^--url=(.*)$' { $o.Url = $Matches[1]; break }
+            '^--url$' { if ($i + 1 -lt $list.Count) { $i++; $o.Url = [string]$list[$i] } else { $o.Bad = '--url needs a value' }; break }
+            '^--sha256=(.*)$' { $o.Sha256 = $Matches[1]; break }
+            '^--sha256$' { if ($i + 1 -lt $list.Count) { $i++; $o.Sha256 = [string]$list[$i] } else { $o.Bad = '--sha256 needs a value' }; break }
             '^--policy=(.*)$' { $o.Policy = $Matches[1]; break }
             '^--policy$' { if ($i + 1 -lt $list.Count) { $i++; $o.Policy = [string]$list[$i] } else { $o.Bad = '--policy needs a value' }; break }
             '^-' { $o.Bad = "unknown option '$a'"; break }
-            default { if ($null -eq $o.App) { $o.App = $a } else { $o.Bad = "unexpected argument '$a'" } }
+            default { if ($null -eq $o.App) { $o.App = $a } elseif ($o.App -eq 'check-file' -and $null -eq $o.File) { $o.File = $a } else { $o.Bad = "unexpected argument '$a'" } }
         }
     }
     return $o
@@ -135,6 +142,7 @@ function Read-Args($Argv) {
 function Show-Usage {
     Write-Prov 'Usage: scoop provenance <app> [-g|--global] [-a|--all] [--json] [--no-receipt] [--policy off|warn|enforce] [--verifier auto|sigstore-shell-cli|gh|native]'
     Write-Prov '       scoop provenance status [--json] [--verifier auto|sigstore-shell-cli|gh|native]'
+    Write-Prov '       scoop provenance check-file <file> --url <url> --sha256 <hash> [--json] [--policy off|warn|enforce] [--verifier ...]'
 }
 
 # ---------------------------------------------------------------- external programs and HTTP
@@ -1149,7 +1157,7 @@ function Invoke-ReleaseVerification($Descriptor, [string]$Path) {
     return @{ Ran = $true; Ok = $false; Detail = Get-FirstLines ($g.Stdout + "`n" + $g.Stderr) 2 }
 }
 
-function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, [string]$Version) {
+function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, [string]$Version, [string]$File = '') {
     $res = [ordered]@{
         url = $Descriptor.Url; asset = $Descriptor.Asset; architecture = $Arch; sha256 = $Descriptor.Sha256; repo = $Descriptor.Repo
         verdict = 'error'; verified = $false; file_checked = $false; backend = 'lookup'; backend_version = $null
@@ -1163,7 +1171,7 @@ function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, 
     $res.verdict = $look.Verdict; $res.detail = $look.Detail
     $res.certificate_repo = $look.CertRepo; $res.workflow = $look.Workflow; $res.commit = $look.Commit; $res.ref = $look.Ref; $res.signed_at = $look.SignedAt
 
-    $cached = Find-CachedFile $CacheDir $App $Version $Descriptor.Sha256
+    $cached = if ($File) { @{ Path = $(if (Test-Path -LiteralPath $File) { $File } else { $null }); Note = $null } } else { Find-CachedFile $CacheDir $App $Version $Descriptor.Sha256 }
     if ($cached.Note) { $res.detail = (($res.detail, $cached.Note) | Where-Object { $_ }) -join '; ' }
     if ($look.Verdict -eq 'attested-by-repo') {
         $nativeNote = $null
@@ -1390,6 +1398,58 @@ function Invoke-Status($Opts) {
     return 1
 }
 
+function Get-PolicySettings($Override) {
+    $policy = if ($Override) { [string]$Override } else { [string](Get-ProvConfig 'provenance' 'off') }
+    $policy = $policy.ToLowerInvariant()
+    if ($policy -notin 'off', 'warn', 'enforce') {
+        Write-Prov "scoop provenance: unknown policy '$policy', using 'off'" 'Yellow'
+        $policy = 'off'
+    }
+    return @{
+        Policy = $policy
+        Strict = (ConvertTo-Bool (Get-ProvConfig 'provenance_strict' $false))
+        Require = (ConvertTo-Bool (Get-ProvConfig 'provenance_require' $false))
+    }
+}
+
+function Write-ResultLine($R) {
+    $color = switch ($R.verdict) {
+        'attested-by-repo' { 'Green' }
+        'release-attestation-only' { 'Yellow' }
+        'not-attested' { 'Yellow' }
+        'not-applicable' { 'DarkGray' }
+        default { 'Red' }
+    }
+    $how = if ($R.verified) { "signature verified by $($R.backend)" } else { 'signature not verified' }
+    $by = if ($R.certificate_repo) { [string]$R.certificate_repo } else { [string]$R.repo }
+    $text = switch ($R.verdict) {
+        'attested-by-repo' { "built by $by, $how" }
+        'release-attestation-only' { "GitHub release attestation only, $how" }
+        'not-attested' { 'no attestation found for this file' }
+        'mismatch' { "built by $by, not the repo named in the URL, $how" }
+        'verification-failed' { 'the attestation did not verify' }
+        'error' { 'could not check' }
+        'not-applicable' { if ($R.detail) { [string]$R.detail } else { 'not a GitHub release download' } }
+        default { [string]$R.verdict }
+    }
+    Write-Prov "provenance: $text" $color
+    if ($R.detail -and $R.verdict -notin 'not-applicable', 'not-attested') { Write-Prov "            $($R.detail)" }
+}
+
+function Invoke-CheckFile($Opts) {
+    if (-not $Opts.File -or -not $Opts.Url -or -not $Opts.Sha256) {
+        Write-Prov 'scoop provenance: check-file needs <file>, --url and --sha256' 'Red'
+        Show-Usage
+        return 1
+    }
+    $pol = Get-PolicySettings $Opts.Policy
+    $res = Test-File (Get-FileDescriptor $Opts.Url $Opts.Sha256) '-' $null '' '' $Opts.File
+    $failures = @(Get-PolicyFailures @($res) $pol.Policy $pol.Strict $pol.Require)
+    if ($Opts.Json) { $res | ConvertTo-Json -Depth 8 } else { Write-ResultLine $res }
+    if ($failures.Count -gt 0) { return 2 }
+    return 0
+}
+
 function Invoke-Provenance($Argv) {
     $o = Read-Args $Argv
     if ($o.Help) { Show-Usage; return 0 }
@@ -1403,6 +1463,7 @@ function Invoke-Provenance($Argv) {
     }
     $script:VerifierChoice = $choice
     if ($o.App -eq 'status' -and -not $o.Bad) { return Invoke-Status $o }
+    if ($o.App -eq 'check-file' -and -not $o.Bad) { return Invoke-CheckFile $o }
     if ($o.Bad -or -not $o.App) {
         $why = if ($o.Bad) { $o.Bad } else { '<app> missing' }
         Write-Prov "scoop provenance: $why" 'Red'
@@ -1410,14 +1471,8 @@ function Invoke-Provenance($Argv) {
         return 1
     }
 
-    $policy = if ($o.Policy) { $o.Policy } else { [string](Get-ProvConfig 'provenance' 'off') }
-    $policy = $policy.ToLowerInvariant()
-    if ($policy -notin 'off', 'warn', 'enforce') {
-        Write-Prov "scoop provenance: unknown policy '$policy', using 'off'" 'Yellow'
-        $policy = 'off'
-    }
-    $strict = ConvertTo-Bool (Get-ProvConfig 'provenance_strict' $false)
-    $require = ConvertTo-Bool (Get-ProvConfig 'provenance_require' $false)
+    $pol = Get-PolicySettings $o.Policy
+    $policy = $pol.Policy; $strict = $pol.Strict; $require = $pol.Require
 
     $root = Get-ScoopRoot $o.Global
     $appDir = Join-Path (Join-Path $root 'apps') $o.App

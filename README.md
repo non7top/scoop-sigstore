@@ -23,6 +23,7 @@ Without Scoop's bucket mechanism, copy `libexec/scoop-provenance.ps1` into the `
 ```
 scoop provenance <app> [-g] [-a] [--json] [--no-receipt] [--policy off|warn|enforce] [--verifier auto|sigstore-shell-cli|gh|native]
 scoop provenance status [--json] [--verifier auto|sigstore-shell-cli|gh|native]
+scoop provenance check-file <file> --url <url> --sha256 <hash> [--json] [--policy off|warn|enforce] [--verifier ...]
 ```
 
 For each file in the app's manifest it looks up the attestation by the manifest's sha256 digest, reads the repo from the signing certificate, and compares it with the repo in the download URL. Verdicts: `attested-by-repo`, `release-attestation-only`, `not-attested`, `mismatch`, `verification-failed`, `error`, `not-applicable`.
@@ -110,6 +111,10 @@ Each GitHub release file costs one request to `api.github.com` (the attestation 
 - Lookups are cached by digest in `<scoop cache>\provenance`: an attestation for 30 days, a not-attested answer for 24 hours (`scoop config provenance_cache_hours <n>`). `scoop config provenance_cache false` turns the cache off. Errors are never cached.
 - When the limit is hit, the remaining lookups of that run are skipped, the reset time is remembered in the cache folder so later runs skip until then, and one note says how many files were not looked up. A lookup error never fails `enforce` unless `provenance_strict` is on.
 - Downloading a release file from github.com (for example a Sigstore bundle shipped next to an asset) is not an API request and does not use the limit.
+
+### Checking one file
+
+`check-file` checks a file that is not an installed app yet. It looks the `--sha256` up for the GitHub repo in `--url` and prints one line, for example `provenance: built by BurntSushi/ripgrep, signature verified by native PowerShell check`. `--json` prints the result object instead. The exit code is 2 under `enforce` when the file fails, 1 for missing options, and 0 otherwise. A download hook in Scoop is meant to call it right after Scoop's own hash check.
 
 ## Policy
 
