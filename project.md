@@ -313,7 +313,7 @@ inside Scoop; standalone it reads just the first file); install info is `scoop-i
 with `architecture`, `url`, `bucket`; the cache file is `<app>#<version>#<7 hex of the URL's
 sha256><ext>`, which the shim does not rely on (it matches by content hash).
 
-Tested: 135 offline checks, 158 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
+Tested: 148 offline checks, 171 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
 checks need `PROV_TEST_DATA`, see the Makefile) and live runs
 (`make smoke`, `tests/smoke.ps1`) in a throwaway container with PowerShell 7.4.2 on
 Ubuntu 22.04, HTTP and gh replaced by recorded real responses in `tests/fixtures`. The
@@ -364,6 +364,11 @@ file the result is a signature on the manifest digest; the receipt has `file_che
 the 119 offline checks in the container (PowerShell 7 on Linux), including the real ripgrep and cli/cli bundles
 and changes to each signed part; not run on Windows PowerShell 5.1, where .NET Framework 4.7 is needed for
 `ECDsa.Create(ECParameters)`.
+
+Bundle files: the built-in check also verifies a message-signature bundle (cosign sign-blob, a
+hashedrekord log entry) that the publisher ships as <asset>.sigstore.json, .sigstore or .cosign.bundle.
+Such a download comes from github.com and is not an API request, so it does not use the 60 an hour.
+The two real bundles in tests/fixtures (this repo's v0.3.0 script and apt-cosign 0.8.2) verify.
 
 Packaging: this repo is also a Scoop bucket. `release.yml` attaches `scoop-provenance.ps1` and
 `SHA256SUMS` (both attested and cosign-signed) to each release; `bucket/scoop-provenance.json` copies

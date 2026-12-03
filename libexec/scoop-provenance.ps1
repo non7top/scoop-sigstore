@@ -13,6 +13,10 @@
 #                      Overrides the 'provenance_verifier' config value. A named verifier is the only
 #                      one used; if it cannot run, the file stays unverified.
 #
+# A Sigstore bundle shipped next to the asset (<asset>.sigstore.json, .sigstore or .cosign.bundle) is
+# verified first by the built-in check and needs no API request; 'provenance_release_bundles' false turns
+# that off, and check-file --bundle <path|url> names one.
+#
 # 'check-file <file> --url <url> --sha256 <hash>' checks one downloaded file and prints one line; it is
 # what a download hook in Scoop calls. Exit 2 under 'enforce' when the file fails.
 #
@@ -106,7 +110,7 @@ function Get-CacheDir([string]$ScoopRoot) {
 }
 
 function Read-Args($Argv) {
-    $o = @{ App = $null; File = $null; Url = $null; Sha256 = $null; Global = $false; All = $false; Json = $false; NoReceipt = $false; Policy = $null; Verifier = $null; Help = $false; Bad = $null }
+    $o = @{ App = $null; File = $null; Url = $null; Sha256 = $null; Bundle = $null; Global = $false; All = $false; Json = $false; NoReceipt = $false; Policy = $null; Verifier = $null; Help = $false; Bad = $null }
     $list = @($Argv)
     for ($i = 0; $i -lt $list.Count; $i++) {
         $a = [string]$list[$i]
@@ -118,6 +122,8 @@ function Read-Args($Argv) {
             '^(-h|--help|/\?)$' { $o.Help = $true; break }
             '^--verifier=(.*)$' { $o.Verifier = $Matches[1]; break }
             '^--verifier$' { if ($i + 1 -lt $list.Count) { $i++; $o.Verifier = [string]$list[$i] } else { $o.Bad = '--verifier needs a value' }; break }
+            '^--bundle=(.*)$' { $o.Bundle = $Matches[1]; break }
+            '^--bundle$' { if ($i + 1 -lt $list.Count) { $i++; $o.Bundle = [string]$list[$i] } else { $o.Bad = '--bundle needs a value' }; break }
             '^--url=(.*)$' { $o.Url = $Matches[1]; break }
             '^--url$' { if ($i + 1 -lt $list.Count) { $i++; $o.Url = [string]$list[$i] } else { $o.Bad = '--url needs a value' }; break }
             '^--sha256=(.*)$' { $o.Sha256 = $Matches[1]; break }
@@ -134,7 +140,7 @@ function Read-Args($Argv) {
 function Show-Usage {
     Write-Prov 'Usage: scoop provenance <app> [-g|--global] [-a|--all] [--json] [--no-receipt] [--policy off|warn|enforce] [--verifier auto|sigstore-shell-cli|gh|native]'
     Write-Prov '       scoop provenance status [--json] [--verifier auto|sigstore-shell-cli|gh|native]'
-    Write-Prov '       scoop provenance check-file <file> --url <url> --sha256 <hash> [--json] [--policy off|warn|enforce] [--verifier ...]'
+    Write-Prov '       scoop provenance check-file <file> --url <url> --sha256 <hash> [--bundle <path|url>] [--json] [--policy off|warn|enforce] [--verifier ...]'
 }
 
 # ---------------------------------------------------------------- external programs and HTTP
@@ -693,7 +699,7 @@ function Test-RekorEntry($Entry, [byte[]]$Payload, [byte[]]$Signature, [byte[]]$
     $kv = Get-PropValue $Entry 'kindVersion'
     $kind = [string](Get-PropValue $kv 'kind')
     $kindVer = [string](Get-PropValue $kv 'version')
-    if ($kind -ne 'dsse' -or $kindVer -ne '0.0.1') { return @{ State = 'unavailable'; Detail = "log entry type '$kind $kindVer' is not supported"; Time = $null } }
+    if ($kind -notin 'dsse', 'hashedrekord' -or $kindVer -ne '0.0.1') { return @{ State = 'unavailable'; Detail = "log entry type '$kind $kindVer' is not supported"; Time = $null } }
     $keyId = [string](Get-PropValue (Get-PropValue $Entry 'logId') 'keyId')
     $trust = $script:NativeTrust.Rekor | Where-Object { $_.KeyId -ceq $keyId } | Select-Object -First 1
     if (-not $trust) { return @{ State = 'unavailable'; Detail = 'the log key is not built into this script'; Time = $null } }
@@ -716,14 +722,26 @@ function Test-RekorEntry($Entry, [byte[]]$Payload, [byte[]]$Signature, [byte[]]$
 
     $bodyBytes = [Convert]::FromBase64String($bodyB64)
     $spec = Get-PropValue ([Text.Encoding]::UTF8.GetString($bodyBytes) | ConvertFrom-Json) 'spec'
-    $payloadHash = [string](Get-PropValue (Get-PropValue $spec 'payloadHash') 'value')
-    if ($payloadHash -ne (ConvertTo-Hex (Get-HashBytes 'sha256' $Payload))) {
-        return @{ State = 'failed'; Detail = 'log entry is for a different payload'; Time = $null }
-    }
     $same = $false
-    foreach ($s in @(Get-PropValue $spec 'signatures')) {
-        $logged = [Convert]::FromBase64String([string](Get-PropValue $s 'signature'))
-        $cert = ConvertFrom-PemText ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string](Get-PropValue $s 'verifier'))))
+    if ($kind -eq 'dsse') {
+        $payloadHash = [string](Get-PropValue (Get-PropValue $spec 'payloadHash') 'value')
+        if ($payloadHash -ne (ConvertTo-Hex (Get-HashBytes 'sha256' $Payload))) {
+            return @{ State = 'failed'; Detail = 'log entry is for a different payload'; Time = $null }
+        }
+        foreach ($s in @(Get-PropValue $spec 'signatures')) {
+            $logged = [Convert]::FromBase64String([string](Get-PropValue $s 'signature'))
+            $cert = ConvertFrom-PemText ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string](Get-PropValue $s 'verifier'))))
+            if ((Test-BytesEqual $logged $Signature) -and (Test-BytesEqual $cert $LeafDer)) { $same = $true }
+        }
+    } else {
+        # hashedrekord: $Payload is the raw digest of the signed file
+        $loggedDigest = [string](Get-PropValue (Get-PropValue (Get-PropValue $spec 'data') 'hash') 'value')
+        if ($loggedDigest -ne (ConvertTo-Hex $Payload)) {
+            return @{ State = 'failed'; Detail = 'log entry is for a different digest'; Time = $null }
+        }
+        $sigDoc = Get-PropValue $spec 'signature'
+        $logged = [Convert]::FromBase64String([string](Get-PropValue $sigDoc 'content'))
+        $cert = ConvertFrom-PemText ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string](Get-PropValue (Get-PropValue $sigDoc 'publicKey') 'content'))))
         if ((Test-BytesEqual $logged $Signature) -and (Test-BytesEqual $cert $LeafDer)) { $same = $true }
     }
     if (-not $same) { return @{ State = 'failed'; Detail = 'log entry has another signature or certificate'; Time = $null } }
@@ -756,9 +774,69 @@ function New-NativeResult([string]$State, [string]$Detail) {
     return @{ State = $State; Detail = $Detail; CertRepo = $null; Workflow = $null; Commit = $null; Ref = $null; SignedAt = $null }
 }
 
+function Test-BundleTrust($Vm, $Leaf, [byte[]]$LeafDer, [byte[]]$LogPayload, [byte[]]$Signature) {
+    $entries = @(Get-PropValue $Vm 'tlogEntries')
+    $time = $null
+    $problems = @()
+    $unsupported = @()
+    foreach ($e in $entries) {
+        $x = Test-RekorEntry $e $LogPayload $Signature $LeafDer
+        if ($x.State -eq 'ok') { if (-not $time) { $time = $x.Time } }
+        elseif ($x.State -eq 'failed') { $problems += $x.Detail }
+        else { $unsupported += $x.Detail }
+    }
+    if ($problems.Count -gt 0) { return @{ State = 'failed'; Detail = ($problems -join '; '); Time = $null } }
+    if (-not $time) {
+        $why = if ($unsupported.Count -gt 0) { $unsupported -join '; ' } else { 'bundle has no transparency log entry' }
+        return @{ State = 'unavailable'; Detail = $why; Time = $null }
+    }
+    if (-not (Test-CertValidAt $Leaf $time)) { return @{ State = 'failed'; Detail = 'signing certificate was not valid at the logged time'; Time = $null } }
+    $c = Test-FulcioChain $Leaf $time
+    if ($c.State -ne 'ok') { return @{ State = $c.State; Detail = $c.Detail; Time = $null } }
+    $bad = Get-LeafProblem $Leaf
+    if ($bad) { return @{ State = 'failed'; Detail = $bad; Time = $null } }
+    return @{ State = 'ok'; Detail = ''; Time = $time }
+}
+
+function Test-NativeMessageBundle($Bundle, [string]$Sha256) {
+    $ms = Get-PropValue $Bundle 'messageSignature'
+    $vm = Get-PropValue $Bundle 'verificationMaterial'
+    $b64 = Get-PropValue (Get-PropValue $vm 'certificate') 'rawBytes'
+    if (-not $b64) {
+        $chain = Get-PropValue (Get-PropValue $vm 'x509CertificateChain') 'certificates'
+        if ($chain) { $b64 = Get-PropValue @($chain)[0] 'rawBytes' }
+    }
+    if (-not $b64) { return (New-NativeResult 'unavailable' 'bundle has no certificate') }
+    $leafDer = [Convert]::FromBase64String($b64)
+    $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 -ArgumentList (,$leafDer)
+
+    $md = Get-PropValue $ms 'messageDigest'
+    if (([string](Get-PropValue $md 'algorithm')) -ne 'SHA2_256') { return (New-NativeResult 'unavailable' 'the signed digest is not SHA-256') }
+    $digest = [Convert]::FromBase64String([string](Get-PropValue $md 'digest'))
+    if ((ConvertTo-Hex $digest) -ne $Sha256) { return (New-NativeResult 'failed' 'the bundle is for another digest') }
+    $sigBytes = [Convert]::FromBase64String([string](Get-PropValue $ms 'signature'))
+
+    $t = Test-BundleTrust $vm $leaf $leafDer $digest $sigBytes
+    if ($t.State -ne 'ok') { return (New-NativeResult $t.State $t.Detail) }
+
+    $key = Get-CertEcdsa $leaf
+    $signed = $false
+    if ($null -ne $key) {
+        try { $signed = [bool]$key.VerifyHash($digest, (ConvertFrom-DerSignature $sigBytes ([int][Math]::Ceiling($key.KeySize / 8.0)))) } catch { $signed = $false }
+    }
+    if (-not $signed) { return (New-NativeResult 'failed' 'file signature does not verify') }
+
+    $ok = New-NativeResult 'verified' ''
+    $idn = Get-CertIdentity $leaf
+    $ok.CertRepo = $idn.CertRepo; $ok.Workflow = $idn.Workflow; $ok.Commit = $idn.Commit; $ok.Ref = $idn.Ref
+    $ok.SignedAt = $t.Time.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    return $ok
+}
+
 function Test-NativeBundle($Bundle, [string]$Sha256) {
     try {
         if (([string](Get-PropValue $Bundle 'mediaType')) -notlike 'application/vnd.dev.sigstore.bundle*') { return (New-NativeResult 'unavailable' 'not a Sigstore bundle') }
+        if ($null -ne (Get-PropValue $Bundle 'messageSignature')) { return (Test-NativeMessageBundle $Bundle $Sha256) }
         $env1 = Get-PropValue $Bundle 'dsseEnvelope'
         if ($null -eq $env1) { return (New-NativeResult 'unavailable' 'bundle has no DSSE envelope') }
         $vm = Get-PropValue $Bundle 'verificationMaterial'
@@ -777,27 +855,9 @@ function Test-NativeBundle($Bundle, [string]$Sha256) {
         if ($sigs.Count -ne 1) { return (New-NativeResult 'unavailable' 'expected exactly one envelope signature') }
         $sigBytes = [Convert]::FromBase64String([string](Get-PropValue $sigs[0] 'sig'))
 
-        $entries = @(Get-PropValue $vm 'tlogEntries')
-        $time = $null
-        $problems = @()
-        $unsupported = @()
-        foreach ($e in $entries) {
-            $x = Test-RekorEntry $e $payload $sigBytes $leafDer
-            if ($x.State -eq 'ok') { if (-not $time) { $time = $x.Time } }
-            elseif ($x.State -eq 'failed') { $problems += $x.Detail }
-            else { $unsupported += $x.Detail }
-        }
-        if ($problems.Count -gt 0) { return (New-NativeResult 'failed' ($problems -join '; ')) }
-        if (-not $time) {
-            $why = if ($unsupported.Count -gt 0) { $unsupported -join '; ' } else { 'bundle has no transparency log entry' }
-            return (New-NativeResult 'unavailable' $why)
-        }
-
-        if (-not (Test-CertValidAt $leaf $time)) { return (New-NativeResult 'failed' 'signing certificate was not valid at the logged time') }
-        $c = Test-FulcioChain $leaf $time
-        if ($c.State -ne 'ok') { return (New-NativeResult $c.State $c.Detail) }
-        $bad = Get-LeafProblem $leaf
-        if ($bad) { return (New-NativeResult 'failed' $bad) }
+        $t = Test-BundleTrust $vm $leaf $leafDer $payload $sigBytes
+        if ($t.State -ne 'ok') { return (New-NativeResult $t.State $t.Detail) }
+        $time = $t.Time
 
         $type = [Text.Encoding]::UTF8.GetBytes($payloadType)
         $pae = Join-Bytes @([Text.Encoding]::UTF8.GetBytes("DSSEv1 $($type.Length) $payloadType $($payload.Length) "), $payload)
@@ -838,6 +898,40 @@ function Invoke-NativeVerification($Bundles, [string]$Sha256, [string]$ExpectedR
     if ($failed.Count -gt 0) { return (New-NativeResult 'failed' (($failed | Select-Object -Unique) -join '; ')) }
     $why = if ($other.Count -gt 0) { ($other | Select-Object -Unique) -join '; ' } else { 'no attestation bundle to check' }
     return (New-NativeResult 'unavailable' $why)
+}
+
+function Test-ReleaseBundlesWanted {
+    if (-not (Test-NativeWanted)) { return $false }
+    return (ConvertTo-Bool (Get-ProvConfig 'provenance_release_bundles' $true))
+}
+
+function Get-ReleaseBundle($Descriptor, [string]$Explicit = '') {
+    # A Sigstore bundle that the publisher ships next to the asset: .sigstore.json, .sigstore or .cosign.bundle
+    if ($Explicit) {
+        try {
+            if ($Explicit -match '^https?://') {
+                $resp = Invoke-Http $Explicit $false
+                if ($resp.Status -ne 200) { return @{ Bundle = $null; Name = $Explicit; Error = "could not be downloaded ($($resp.Status) $($resp.Error))" } }
+                $text = Get-HttpText $resp
+            } else {
+                $text = Get-Content -LiteralPath $Explicit -Raw -ErrorAction Stop
+            }
+            return @{ Bundle = ($text | ConvertFrom-Json); Name = $Explicit; Error = $null }
+        } catch {
+            return @{ Bundle = $null; Name = $Explicit; Error = "could not be read ($($_.Exception.Message))" }
+        }
+    }
+    $base = ($Descriptor.Url -split '#')[0]
+    if ($base -notmatch '^https://github\.com/[^/]+/[^/]+/releases/download/[^?]+$') { return $null }
+    foreach ($suffix in '.sigstore.json', '.sigstore', '.cosign.bundle') {
+        $resp = Invoke-Http ($base + $suffix) $false
+        if ($resp.Status -ne 200) { continue }
+        try { $doc = (Get-HttpText $resp) | ConvertFrom-Json } catch { continue }
+        if (([string](Get-PropValue $doc 'mediaType')) -like 'application/vnd.dev.sigstore.bundle*') {
+            return @{ Bundle = $doc; Name = (($base -split '/')[-1]) + $suffix; Error = $null }
+        }
+    }
+    return $null
 }
 
 function Test-NativeEnabled {
@@ -1041,7 +1135,7 @@ function Invoke-ReleaseVerification($Descriptor, [string]$Path) {
     return @{ Ran = $true; Ok = $false; Detail = Get-FirstLines ($g.Stdout + "`n" + $g.Stderr) 2 }
 }
 
-function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, [string]$Version, [string]$File = '') {
+function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, [string]$Version, [string]$File = '', [string]$Bundle = '') {
     $res = [ordered]@{
         url = $Descriptor.Url; asset = $Descriptor.Asset; architecture = $Arch; sha256 = $Descriptor.Sha256; repo = $Descriptor.Repo
         verdict = 'error'; verified = $false; file_checked = $false; backend = 'lookup'; backend_version = $null
@@ -1051,12 +1145,37 @@ function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, 
         $res.verdict = 'not-applicable'; $res.backend = $null; $res.detail = $Descriptor.NotApplicable
         return $res
     }
+    $cached = if ($File) { @{ Path = $(if (Test-Path -LiteralPath $File) { $File } else { $null }); Note = $null } } else { Find-CachedFile $CacheDir $App $Version $Descriptor.Sha256 }
+
+    # a bundle the publisher ships with the release needs no API request
+    $bundleNote = $null
+    if (($Bundle -and $script:VerifierChoice -in 'auto', 'native') -or (Test-ReleaseBundlesWanted)) {
+        $rb = Get-ReleaseBundle $Descriptor $Bundle
+        if ($rb -and $rb.Error) {
+            $bundleNote = "release bundle $($rb.Name) $($rb.Error)"
+        } elseif ($rb) {
+            $n = Invoke-NativeVerification @($rb.Bundle) $Descriptor.Sha256 $Descriptor.Repo
+            if ($n.State -eq 'verified') {
+                $res.verdict = 'attested-by-repo'; $res.verified = $true; $res.file_checked = [bool]$cached.Path
+                $res.backend = 'native PowerShell check (release bundle)'; $res.backend_version = $null
+                $res.certificate_repo = $n.CertRepo; $res.workflow = $n.Workflow; $res.commit = $n.Commit; $res.ref = $n.Ref; $res.signed_at = $n.SignedAt
+                if ($cached.Note) { $res.detail = $cached.Note }
+                return $res
+            } elseif ($n.State -eq 'failed') {
+                $res.verdict = 'verification-failed'; $res.backend = 'native PowerShell check (release bundle)'
+                $res.detail = "release bundle $($rb.Name) failed: $($n.Detail)"
+                return $res
+            }
+            $bundleNote = "release bundle $($rb.Name) could not be verified ($($n.Detail))"
+        }
+    }
+
     $look = Get-LookupVerdict $Descriptor.Repo $Descriptor.Sha256
     $res.verdict = $look.Verdict; $res.detail = $look.Detail
     $res.certificate_repo = $look.CertRepo; $res.workflow = $look.Workflow; $res.commit = $look.Commit; $res.ref = $look.Ref; $res.signed_at = $look.SignedAt
 
-    $cached = if ($File) { @{ Path = $(if (Test-Path -LiteralPath $File) { $File } else { $null }); Note = $null } } else { Find-CachedFile $CacheDir $App $Version $Descriptor.Sha256 }
     if ($cached.Note) { $res.detail = (($res.detail, $cached.Note) | Where-Object { $_ }) -join '; ' }
+    if ($bundleNote -and $look.Verdict -ne 'attested-by-repo') { $res.detail = (($res.detail, $bundleNote) | Where-Object { $_ }) -join '; ' }
     if ($look.Verdict -eq 'attested-by-repo') {
         $nativeNote = $null
         if (Test-NativeWanted) {
@@ -1317,7 +1436,7 @@ function Invoke-CheckFile($Opts) {
         return 1
     }
     $pol = Get-PolicySettings $Opts.Policy
-    $res = Test-File (Get-FileDescriptor $Opts.Url $Opts.Sha256) '-' $null '' '' $Opts.File
+    $res = Test-File (Get-FileDescriptor $Opts.Url $Opts.Sha256) '-' $null '' '' $Opts.File $(if ($Opts.Bundle) { [string]$Opts.Bundle } else { '' })
     $failures = @(Get-PolicyFailures @($res) $pol.Policy $pol.Strict $pol.Require)
     if ($Opts.Json) { $res | ConvertTo-Json -Depth 8 } else { Write-ResultLine $res }
     if ($failures.Count -gt 0) { return 2 }
