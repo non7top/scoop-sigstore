@@ -15,11 +15,10 @@ function Invoke-Scoop([string[]]$ScoopArgs) {
     return [pscustomobject]@{ Code = $LASTEXITCODE; Text = $text }
 }
 
-# 1. The fork's Scoop code over the installed core
-foreach ($d in 'lib', 'libexec') {
-    Remove-Item (Join-Path $core $d) -Recurse -Force
-    Copy-Item (Join-Path $ForkDir $d) (Join-Path $core $d) -Recurse
-}
+# 1. The fork's Scoop code over the installed core: all of it, since develop needs files the release lacks
+robocopy $ForkDir $core /MIR /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) { throw "robocopy failed with $LASTEXITCODE" }
+$global:LASTEXITCODE = 0
 if (-not (Select-String -Path (Join-Path $core 'lib\download.ps1') -Pattern 'Invoke-ProvenanceCheck' -Quiet)) { throw 'the hook is not in the installed core' }
 
 # 2. The command, in the place Scoop looks for external commands
