@@ -138,7 +138,7 @@ make test     # offline, in a throwaway PowerShell container
 make smoke    # live GitHub API calls, unauthenticated
 ```
 
-`make test` runs 143 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
+`make test` runs 163 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
 
 ## Audit and plan
 
