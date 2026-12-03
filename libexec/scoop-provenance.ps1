@@ -28,6 +28,12 @@
 # attestation bundle against the manifest digest ('scoop config provenance_native false' turns that off),
 # then, on the cached download, by sigstore-shell-cli, then by gh attestation verify. Without any of them
 # the result is a lookup by digest and says so. 'provenance_verifier' or --verifier picks one.
+#
+# API limit: each GitHub release file costs one api.github.com request (60 an hour without a token, 5000
+# with one). The token is read from SCOOP_GH_TOKEN, 'scoop config gh_token', GH_TOKEN, GITHUB_TOKEN, or
+# gh. Lookups are cached by digest in <scoop cache>\provenance ('scoop config provenance_cache false' turns
+# that off; 'provenance_cache_hours' sets how long a not-attested answer is kept, default 24). After the
+# limit is hit, later lookups are skipped until it resets and one note says so.
 
 Set-StrictMode -Version 2.0
 
@@ -37,6 +43,8 @@ $script:HttpClient = $null
 $script:Token = $null
 $script:TokenResolved = $false
 $script:Verifier = $null
+$script:TokenFrom = $null
+$script:RateLimit = @{ Hit = $false; Reset = $null; Limited = 0 }
 $script:VerifierChoice = 'auto'
 
 function Write-Prov([string]$Text, [string]$Color) {
@@ -184,15 +192,23 @@ function Get-VerifierState {
 function Get-ApiToken {
     if ($script:TokenResolved) { return $script:Token }
     $script:TokenResolved = $true
-    $t = if ($env:GH_TOKEN) { $env:GH_TOKEN } elseif ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN } else { $null }
+    $t = $null; $from = $null
+    $candidates = @(
+        @('SCOOP_GH_TOKEN', $env:SCOOP_GH_TOKEN),
+        @('scoop config gh_token', (Get-ProvConfig 'gh_token' $null)),
+        @('GH_TOKEN', $env:GH_TOKEN),
+        @('GITHUB_TOKEN', $env:GITHUB_TOKEN)
+    )
+    foreach ($c in $candidates) { if ($c[1]) { $t = [string]$c[1]; $from = $c[0]; break } }
     if (-not $t) {
         $st = Get-VerifierState
         if ($st.GhLoggedIn) {
             $r = Invoke-Gh @('auth', 'token')
-            if ($r.ExitCode -eq 0 -and $r.Stdout.Trim()) { $t = $r.Stdout.Trim() }
+            if ($r.ExitCode -eq 0 -and $r.Stdout.Trim()) { $t = $r.Stdout.Trim(); $from = 'gh auth token' }
         }
     }
     $script:Token = $t
+    $script:TokenFrom = $from
     return $t
 }
 
@@ -203,7 +219,7 @@ function Invoke-Http([string]$Uri, [bool]$Authenticated = $false) {
         $script:HttpClient = New-Object System.Net.Http.HttpClient
         $script:HttpClient.Timeout = [TimeSpan]::FromSeconds(60)
     }
-    $result = @{ Status = 0; Bytes = [byte[]]@(); Link = ''; Error = $null }
+    $result = @{ Status = 0; Bytes = [byte[]]@(); Link = ''; Error = $null; RateRemaining = $null; RateReset = $null }
     try {
         $req = New-Object System.Net.Http.HttpRequestMessage -ArgumentList ([System.Net.Http.HttpMethod]::Get), $Uri
         $null = $req.Headers.TryAddWithoutValidation('User-Agent', "$($script:ToolName)/$($script:ToolVersion)")
@@ -217,6 +233,8 @@ function Invoke-Http([string]$Uri, [bool]$Authenticated = $false) {
         $result.Bytes = [byte[]]$resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
         $vals = $null
         if ($resp.Headers.TryGetValues('Link', [ref]$vals)) { $result.Link = ($vals -join ', ') }
+        if ($resp.Headers.TryGetValues('X-RateLimit-Remaining', [ref]$vals)) { $result.RateRemaining = [int]($vals | Select-Object -First 1) }
+        if ($resp.Headers.TryGetValues('X-RateLimit-Reset', [ref]$vals)) { $result.RateReset = [long]($vals | Select-Object -First 1) }
         $resp.Dispose()
     } catch {
         $result.Error = $_.Exception.Message
@@ -851,7 +869,104 @@ function Test-NativeWanted {
 
 # ---------------------------------------------------------------- lookup and verdict
 
+# ---------------------------------------------------------------- API limit and lookup cache
+
+function Reset-RateLimitState { $script:RateLimit = @{ Hit = $false; Reset = $null; Limited = 0 } }
+
+function Get-LookupCacheDir {
+    if (-not (ConvertTo-Bool (Get-ProvConfig 'provenance_cache' $true))) { return $null }
+    return (Join-Path (Get-CacheDir (Get-ScoopRoot $false)) 'provenance')
+}
+
+function Get-LookupCacheFile([string]$Repo, [string]$Sha256) {
+    $dir = Get-LookupCacheDir
+    if (-not $dir) { return $null }
+    return (Join-Path $dir (($Repo -replace '[^A-Za-z0-9._-]', '_') + '#' + $Sha256 + '.json'))
+}
+
+function Read-LookupCache([string]$Repo, [string]$Sha256) {
+    $f = Get-LookupCacheFile $Repo $Sha256
+    if (-not $f -or -not (Test-Path -LiteralPath $f)) { return $null }
+    try {
+        $doc = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+        $state = [string](Get-PropValue $doc 'state')
+        $age = [DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse([string](Get-PropValue $doc 'fetched_at'))
+        $maxHours = if ($state -eq 'ok') { 720 } else { [double](Get-ProvConfig 'provenance_cache_hours' 24) }
+        if ($state -notin 'ok', 'none' -or $age.TotalHours -gt $maxHours -or $age.TotalSeconds -lt -60) { return $null }
+        return @{ State = $state; Items = @(Get-PropValue $doc 'items'); Detail = ''; Cached = $true }
+    } catch { return $null }
+}
+
+function Write-LookupCache([string]$Repo, [string]$Sha256, $Lookup) {
+    $f = Get-LookupCacheFile $Repo $Sha256
+    if (-not $f) { return }
+    try {
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $f)
+        $doc = [ordered]@{ fetched_at = [DateTimeOffset]::UtcNow.ToString('o'); state = $Lookup.State; items = @($Lookup.Items) }
+        $tmp = "$f.tmp"
+        [System.IO.File]::WriteAllText($tmp, ($doc | ConvertTo-Json -Depth 30), (New-Object System.Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $tmp -Destination $f -Force
+    } catch { $null = $_ }
+}
+
+function Get-RateLimitFile {
+    $dir = Get-LookupCacheDir
+    if (-not $dir) { return $null }
+    return (Join-Path $dir 'rate-limit.json')
+}
+
+function ConvertFrom-UnixTime([long]$Seconds) {
+    return (New-Object DateTime 1970, 1, 1, 0, 0, 0, ([DateTimeKind]::Utc)).AddSeconds($Seconds)
+}
+
+function Import-RateLimitFile {
+    if ($script:RateLimit.Hit) { return }
+    $f = Get-RateLimitFile
+    if (-not $f -or -not (Test-Path -LiteralPath $f)) { return }
+    try {
+        $reset = [DateTimeOffset]::Parse([string](Get-PropValue (Get-Content -LiteralPath $f -Raw | ConvertFrom-Json) 'reset'))
+        if ($reset -gt [DateTimeOffset]::UtcNow) { $script:RateLimit.Hit = $true; $script:RateLimit.Reset = $reset }
+    } catch { $null = $_ }
+}
+
+function Test-RateLimitResponse($Resp) {
+    if ($Resp.Status -eq 429) { return $true }
+    if ($Resp.Status -ne 403) { return $false }
+    $rem = $Resp['RateRemaining']
+    if ($null -ne $rem -and $rem -eq 0) { return $true }
+    return ((Get-HttpText $Resp) -match 'rate limit')
+}
+
+function Set-RateLimited($Resp) {
+    $reset = $Resp['RateReset']
+    $when = if ($reset) { [DateTimeOffset](ConvertFrom-UnixTime ([long]$reset)) } else { [DateTimeOffset]::UtcNow.AddMinutes(10) }
+    $script:RateLimit.Hit = $true
+    $script:RateLimit.Reset = $when
+    $f = Get-RateLimitFile
+    if ($f) {
+        try {
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $f)
+            [System.IO.File]::WriteAllText($f, (@{ reset = $when.ToString('o') } | ConvertTo-Json), (New-Object System.Text.UTF8Encoding $false))
+        } catch { $null = $_ }
+    }
+}
+
 function Get-Attestations([string]$Repo, [string]$Sha256) {
+    $cached = Read-LookupCache $Repo $Sha256
+    if ($cached) { return $cached }
+    Import-RateLimitFile
+    if ($script:RateLimit.Hit) {
+        $script:RateLimit.Limited++
+        return @{ State = 'error'; Items = @(); Detail = 'lookup skipped: the GitHub API limit was reached' }
+    }
+    $wasHit = $script:RateLimit.Hit
+    $r = Get-AttestationsLive $Repo $Sha256
+    if ($r.State -in 'ok', 'none') { Write-LookupCache $Repo $Sha256 $r }
+    elseif ($script:RateLimit.Hit -and -not $wasHit) { $script:RateLimit.Limited++ }
+    return $r
+}
+
+function Get-AttestationsLive([string]$Repo, [string]$Sha256) {
     $items = New-Object System.Collections.Generic.List[object]
     $page = 1
     while ($true) {
@@ -860,7 +975,8 @@ function Get-Attestations([string]$Repo, [string]$Sha256) {
         if ($resp.Status -eq 404 -and $page -eq 1) { return @{ State = 'none'; Items = @(); Detail = '' } }
         if ($resp.Status -ne 200) {
             $why = if ($resp.Error) { $resp.Error } else { "HTTP $($resp.Status)" }
-            if ($resp.Status -in 403, 429) { $why += ' (rate limit or access; set GH_TOKEN or run: gh auth login)' }
+            if (Test-RateLimitResponse $resp) { Set-RateLimited $resp; $why += ' (GitHub API limit reached)' }
+            elseif ($resp.Status -in 403, 429) { $why += ' (rate limit or access; set a token with: scoop config gh_token <token>)' }
             return @{ State = 'error'; Items = @(); Detail = "lookup failed: $why" }
         }
         try {
@@ -1128,6 +1244,13 @@ $script:VerdictMeaning = @{
     'not-applicable'           = 'not a GitHub release download'
 }
 
+function Write-RateLimitNote {
+    $when = if ($script:RateLimit.Reset) { " (resets at $($script:RateLimit.Reset.UtcDateTime.ToString('HH:mm')) UTC)" } else { '' }
+    $hint = if ($script:Token) { "A token ($($script:TokenFrom)) was already in use." } else { "Set a token with 'scoop config gh_token <token>' to go from 60 to 5000 requests an hour." }
+    Write-Prov ''
+    Write-Prov "note: the GitHub API limit was reached$when; $($script:RateLimit.Limited) file(s) were not looked up. $hint" 'Yellow'
+}
+
 function Write-Result($R) {
     $color = switch ($R.verdict) {
         'attested-by-repo' { 'Green' }
@@ -1206,7 +1329,8 @@ function Write-StatusRow([string]$Label, [string]$Value, [string]$Color) {
 function Invoke-Status($Opts) {
     $state = Get-VerifierState
     $token = Get-ApiToken
-    $tokenFrom = if ($env:GH_TOKEN) { 'GH_TOKEN' } elseif ($env:GITHUB_TOKEN) { 'GITHUB_TOKEN' } elseif ($token) { 'gh auth token' } else { $null }
+    $tokenFrom = $script:TokenFrom
+    $cacheDir = Get-LookupCacheDir
     $psv = $PSVersionTable.PSVersion.ToString()
     $edition = if ($PSVersionTable.PSEdition) { $PSVersionTable.PSEdition } else { 'Desktop' }
     $root = Get-ScoopRoot $Opts.Global
@@ -1240,6 +1364,7 @@ function Invoke-Status($Opts) {
         gh = [ordered]@{ found = $state.Gh; version = $state.GhVersion; logged_in = $state.GhLoggedIn }
         sigstore_shell_cli = [ordered]@{ found = $state.Ssc; version = $state.SscVersion }
         verifier_choice = $choice
+        lookup_cache = [ordered]@{ enabled = [bool]$cacheDir; dir = $cacheDir }
         native_check = [ordered]@{ enabled = $nativeOn; usable = $nativeOk; detail = $script:NativeSupportWhy }
         api_token = $tokenFrom
         github_api = [ordered]@{ reachable = $api.Reachable; limit = $api.Limit; remaining = $api.Remaining; detail = $api.Detail }
@@ -1256,6 +1381,7 @@ function Invoke-Status($Opts) {
         Write-StatusRow 'native check' $(if (-not $nativeOn) { "off ('scoop config provenance_native true' turns it on)" } elseif ($nativeOk) { 'built in (Sigstore public good roots)' } else { "NOT usable ($($script:NativeSupportWhy))" }) $(if ($nativeOn -and $nativeOk) { $ok } else { $no })
         Write-StatusRow 'sigstore-shell-cli' $(if ($state.Ssc) { "found $($state.SscVersion)" } else { 'not found' }) $(if ($state.Ssc) { $ok } else { $no })
         Write-StatusRow 'gh' $(if (-not $state.Gh) { 'not found' } elseif ($state.GhLoggedIn) { "$($state.GhVersion), logged in" } else { "$($state.GhVersion), NOT logged in (gh auth login)" }) $(if ($state.Gh -and $state.GhLoggedIn) { $ok } else { $no })
+        Write-StatusRow 'lookup cache' $(if ($cacheDir) { "on, $cacheDir" } else { 'off' }) $ok
         Write-StatusRow 'github api' $(if ($api.Reachable) { "reachable, $($api.Remaining) of $($api.Limit) requests left, token from $(if ($tokenFrom) { $tokenFrom } else { 'none (unauthenticated)' })" } else { "NOT reachable ($($api.Detail))" }) $(if ($api.Reachable) { $ok } else { 'Red' })
         if ($verify) { Write-Prov "  signature checks via $verify" $ok }
         else { Write-Prov '  signature checks: none available, results would be lookups by digest only' $no }
@@ -1267,6 +1393,7 @@ function Invoke-Status($Opts) {
 function Invoke-Provenance($Argv) {
     $o = Read-Args $Argv
     if ($o.Help) { Show-Usage; return 0 }
+    Reset-RateLimitState
     $choice = Resolve-VerifierChoice $o.Verifier
     if (-not $choice) {
         $given = if ($o.Verifier) { $o.Verifier } else { [string](Get-ProvConfig 'provenance_verifier' 'auto') }
@@ -1350,6 +1477,7 @@ function Invoke-Provenance($Argv) {
             Write-Prov '  note: no verifier found (gh or sigstore-shell-cli), so results are lookups by digest only.' 'Yellow'
         }
         foreach ($r in $results) { Write-Result $r }
+        if ($script:RateLimit.Limited -gt 0) { Write-RateLimitNote }
     }
 
     if (-not $o.NoReceipt) {

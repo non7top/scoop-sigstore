@@ -38,7 +38,9 @@ $script:SscHandler = { param($a) @{ ExitCode = 1; Stdout = ''; Stderr = 'no hand
 function Invoke-Ssc([string[]]$SscArgs) { & $script:SscHandler $SscArgs }
 $script:NativeOn = $false
 function Test-NativeEnabled { return $script:NativeOn }
-function Reset-Verifiers { $script:Verifier = $null; $script:TokenResolved = $false; $script:Token = $null }
+function Reset-Verifiers { $script:Verifier = $null; $script:TokenResolved = $false; $script:Token = $null; $script:TokenFrom = $null }
+$script:TestCacheDir = $null
+function Get-LookupCacheDir { return $script:TestCacheDir }
 
 $rgJson = [Text.Encoding]::UTF8.GetString((Read-Fx 'api-ripgrep.json'))
 $ggJson = [Text.Encoding]::UTF8.GetString((Read-Fx 'api-gg-release.json'))
@@ -120,7 +122,12 @@ $e = Get-LookupVerdict 'a/b' $RG
 Check 'verdict: 500 is error, not not-attested' ($e.Verdict -eq 'error' -and $e.Detail -like '*HTTP 500*') $e.Detail
 Set-Routes @(Route 'attestations' (New-Resp 403 '{"message":"rate limit"}'))
 $e = Get-LookupVerdict 'a/b' $RG
-Check 'verdict: 403 is error with a hint' ($e.Verdict -eq 'error' -and $e.Detail -like '*GH_TOKEN*') $e.Detail
+Check 'verdict: a 403 that names the limit is an error that says so' ($e.Verdict -eq 'error' -and $e.Detail -like '*limit reached*') $e.Detail
+Reset-RateLimitState
+Set-Routes @(Route 'attestations' (New-Resp 403 '{"message":"Resource not accessible"}'))
+$e = Get-LookupVerdict 'o/r' ('a' * 64)
+Check 'verdict: another 403 is an error with the token hint' ($e.Verdict -eq 'error' -and $e.Detail -like '*scoop config gh_token*') $e.Detail
+Reset-RateLimitState
 Set-Routes @(Route 'attestations' (New-Resp 200 'not json'))
 Check 'verdict: bad JSON is error' ((Get-LookupVerdict 'a/b' $RG).Verdict -eq 'error')
 Set-Routes @(Route 'attestations' (New-Resp 200 '{"attestations":[]}'))
@@ -568,6 +575,78 @@ $r = Run-Cmd @('status', '--verifier', 'gh')
 Check 'status text: verifier row shows the choice' ($r.Text -match 'verifier\s+gh only') $r.Text
 $script:NativeOn = $false
 Reset-Verifiers
+
+# ---- token sources, lookup cache and the API limit
+$savedT = @{ S = $env:SCOOP_GH_TOKEN; G = $env:GH_TOKEN; H = $env:GITHUB_TOKEN }
+$env:SCOOP_GH_TOKEN = 't-scoop-env'; $env:GH_TOKEN = 't-gh'; $env:GITHUB_TOKEN = 't-github'
+Reset-Verifiers
+Check 'token: SCOOP_GH_TOKEN wins' ((Get-ApiToken) -eq 't-scoop-env' -and $script:TokenFrom -eq 'SCOOP_GH_TOKEN')
+$env:SCOOP_GH_TOKEN = $null
+New-Item -ItemType Directory -Force (Join-Path $env:XDG_CONFIG_HOME 'scoop') | Out-Null
+'{"gh_token":"t-cfg"}' | Set-Content (Join-Path (Join-Path $env:XDG_CONFIG_HOME 'scoop') 'config.json')
+Reset-Verifiers
+Check 'token: scoop config gh_token is next' ((Get-ApiToken) -eq 't-cfg' -and $script:TokenFrom -eq 'scoop config gh_token')
+Remove-Item (Join-Path (Join-Path $env:XDG_CONFIG_HOME 'scoop') 'config.json')
+Reset-Verifiers
+Check 'token: then GH_TOKEN, then GITHUB_TOKEN' ((Get-ApiToken) -eq 't-gh' -and $script:TokenFrom -eq 'GH_TOKEN')
+$env:GH_TOKEN = $null
+Reset-Verifiers
+Check 'token: GITHUB_TOKEN last of the environment ones' ((Get-ApiToken) -eq 't-github' -and $script:TokenFrom -eq 'GITHUB_TOKEN')
+$env:SCOOP_GH_TOKEN = $savedT.S; $env:GH_TOKEN = $savedT.G; $env:GITHUB_TOKEN = $savedT.H
+Reset-Verifiers
+
+$script:TestCacheDir = Join-Path $tmp 'lookup-cache'
+Reset-RateLimitState
+Set-Routes $ripgrepRoutes
+$c1 = Get-Attestations 'BurntSushi/ripgrep' $RG
+$c2 = Get-Attestations 'BurntSushi/ripgrep' $RG
+$reqs = @($script:HttpLog | Where-Object { $_ -match 'attestations' }).Count
+Check 'cache: the second lookup of a digest makes no request' ($c1.State -eq 'ok' -and $c2.State -eq 'ok' -and $c2['Cached'] -eq $true -and $reqs -eq 1) "requests=$reqs"
+Check 'cache: a cached lookup still gives the verdict' ((Get-LookupVerdict 'BurntSushi/ripgrep' $RG).Verdict -eq 'attested-by-repo')
+Set-Routes @((Route 'attestations' (New-Resp 404 '{}')))
+$z = '0' * 64
+$n1 = Get-Attestations 'o/none' $z
+$n2 = Get-Attestations 'o/none' $z
+Check 'cache: a not-attested answer is cached too' ($n1.State -eq 'none' -and $n2.State -eq 'none' -and @($script:HttpLog | Where-Object { $_ -match 'attestations' }).Count -eq 1)
+$nf = Join-Path $script:TestCacheDir ('o_none#' + $z + '.json')
+$nd = Get-Content $nf -Raw | ConvertFrom-Json
+$nd.fetched_at = [DateTimeOffset]::UtcNow.AddHours(-30).ToString('o')
+[IO.File]::WriteAllText($nf, ($nd | ConvertTo-Json -Depth 10))
+$null = Get-Attestations 'o/none' $z
+Check 'cache: a not-attested answer older than a day is asked again' (@($script:HttpLog | Where-Object { $_ -match 'attestations' }).Count -eq 2)
+Set-Routes @((Route 'attestations' (New-Resp 500 'oops')))
+$h = '1' * 64
+$e = Get-Attestations 'o/err' $h
+Set-Routes $ripgrepRoutes
+$e2 = Get-Attestations 'BurntSushi/ripgrep' $RG
+Check 'cache: an error is not cached' ($e.State -eq 'error' -and -not (Test-Path (Join-Path $script:TestCacheDir ('o_err#' + $h + '.json'))))
+
+$limited = New-Resp 403 '{"message":"API rate limit exceeded"}'
+$limited.RateRemaining = 0
+$limited.RateReset = [long][DateTimeOffset]::UtcNow.AddMinutes(30).ToUnixTimeSeconds()
+Set-Routes @((Route 'attestations' $limited))
+Reset-RateLimitState
+$l1 = Get-Attestations 'o/r1' ('2' * 64)
+$l2 = Get-Attestations 'o/r2' ('3' * 64)
+Check 'limit: the first answer says so and the next lookup makes no request' ($l1.State -eq 'error' -and $l1.Detail -like '*limit reached*' -and $l2.Detail -like '*skipped*' -and @($script:HttpLog | Where-Object { $_ -match 'attestations' }).Count -eq 1 -and $script:RateLimit.Limited -eq 2) ($l1.Detail + ' / ' + $l2.Detail)
+Check 'limit: the reset time is remembered in the cache folder' (Test-Path (Join-Path $script:TestCacheDir 'rate-limit.json'))
+Reset-RateLimitState
+Set-Routes $ripgrepRoutes
+$l3 = Get-Attestations 'o/r4' ('4' * 64)
+Check 'limit: a later run skips lookups until the reset' ($l3.Detail -like '*skipped*' -and @($script:HttpLog | Where-Object { $_ -match 'attestations' }).Count -eq 0)
+$rf = Join-Path $script:TestCacheDir 'rate-limit.json'
+[IO.File]::WriteAllText($rf, (@{ reset = [DateTimeOffset]::UtcNow.AddMinutes(-5).ToString('o') } | ConvertTo-Json))
+Reset-RateLimitState
+$l4 = Get-Attestations 'o/r5' ('5' * 64)
+Check 'limit: after the reset time lookups work again' ($l4.State -in 'none', 'ok' -and $l4.Detail -notlike '*skipped*')
+Remove-Item $rf -ErrorAction SilentlyContinue
+Set-Routes @((Route 'attestations' $limited))
+$script:TestCacheDir = Join-Path $tmp 'lookup-cache-limit'
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+Check 'limit: the command prints one note, with the fix, and enforce does not fail on it' ($r.Code -eq 0 -and ([regex]::Matches($r.Text, 'GitHub API limit was reached')).Count -eq 1 -and $r.Text -match '1 file\(s\) were not looked up' -and $r.Text -match 'scoop config gh_token') $r.Text
+$script:TestCacheDir = $null
+Reset-RateLimitState
+Set-Routes $ripgrepRoutes
 
 # ---- status
 function gh { }
