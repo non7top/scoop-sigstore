@@ -40,7 +40,7 @@ jobs:
           repository: ${{ env.FORK_REPO }}
           ref: ${{ env.FORK_REF }}
           path: scoop_fork
-          fetch-depth: 3
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install and cache test dependencies
@@ -49,13 +49,13 @@ jobs:
           modules-to-cache: PSScriptAnalyzer, BuildHelpers, Pester
           shell: ${{ matrix.shell }}
 
-      # Scoop's changed-file logic looks at one commit; the prototype has a feature and a test commit.
+      # Scoop's changed-file logic looks at one commit, and the prototype has several on top of develop.
       - name: Squash the prototype's commits on the runner, for the changed-file check only
         working-directory: scoop_fork
         run: |
           git config user.name runner
           git config user.email runner@example.invalid
-          git reset --soft HEAD~2
+          git reset --soft (git merge-base HEAD origin/develop)
           git commit -m 'feat(download): check provenance after the hash check'
 
       - name: Scoop's tests for the prototype
