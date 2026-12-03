@@ -82,6 +82,7 @@ scoop-provenance 0.2.0 on PowerShell 5.1.26100.9818 (Desktop)
   native check         built in (Sigstore public good roots)
   sigstore-shell-cli   found sigstore-shell-cli 0.4.2
   gh                   not found
+  lookup cache         on, C:\Users\you\scoop\cache\provenance
   github api           reachable, 53 of 60 requests left, token from none (unauthenticated)
   signature checks via native PowerShell check
 ```
@@ -101,6 +102,15 @@ iwr https://raw.githubusercontent.com/non7top/scoop-sigstore/master/libexec/scoo
 
 Do not feed it to `iex`: the script ends with `exit`, which closes the PowerShell session when the text is evaluated that way.
 
+### API limits
+
+Each GitHub release file costs one request to `api.github.com` (the attestation lookup, a 404 included). GitHub allows 60 requests an hour per IP address without a token and 5,000 an hour with one, so updating many apps without a token can reach the limit, and so can several people behind one IP.
+
+- Set a token once with `scoop config gh_token <token>`. The command reads the same places Scoop does for its own downloads, in this order: `SCOOP_GH_TOKEN`, `scoop config gh_token`, `GH_TOKEN`, `GITHUB_TOKEN`, then a logged-in `gh`. `status` shows which one is in use, never the value.
+- Lookups are cached by digest in `<scoop cache>\provenance`: an attestation for 30 days, a not-attested answer for 24 hours (`scoop config provenance_cache_hours <n>`). `scoop config provenance_cache false` turns the cache off. Errors are never cached.
+- When the limit is hit, the remaining lookups of that run are skipped, the reset time is remembered in the cache folder so later runs skip until then, and one note says how many files were not looked up. A lookup error never fails `enforce` unless `provenance_strict` is on.
+- Downloading a release file from github.com (for example a Sigstore bundle shipped next to an asset) is not an API request and does not use the limit.
+
 ## Policy
 
 `scoop config provenance off|warn|enforce` (default `off`). The command always runs when called by hand. The policy only decides the exit code: 2 under `enforce` when a file is a mismatch, verification-failed, or attested but not checked by any verifier. `provenance_strict` makes lookup errors fail under `enforce`. `provenance_require` makes files without an attestation by the repo fail under `enforce`.
@@ -114,7 +124,7 @@ make test     # offline, in a throwaway PowerShell container
 make smoke    # live GitHub API calls, unauthenticated
 ```
 
-`make test` runs 128 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
+`make test` runs 143 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
 
 ## Audit and plan
 
