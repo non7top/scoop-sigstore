@@ -1164,6 +1164,10 @@ function Get-ManifestFiles($Manifest, [string[]]$Archs) {
     }
 }
 
+function Write-StatusRow([string]$Label, [string]$Value, [string]$Color) {
+    Write-Prov ("  {0,-20} {1}" -f $Label, $Value) $Color
+}
+
 function Invoke-Status($Opts) {
     $state = Get-VerifierState
     $token = Get-ApiToken
@@ -1206,12 +1210,12 @@ function Invoke-Status($Opts) {
     } else {
         $ok = 'Green'; $no = 'Yellow'
         Write-Prov "scoop-provenance $($script:ToolVersion) on PowerShell $psv ($edition)"
-        Write-Prov ("  scoop command    {0}" -f $(if ($scoopCmd) { 'found' } else { 'not found (standalone use is fine)' })) $(if ($scoopCmd) { $ok } else { $no })
-        Write-Prov ("  scoop root       {0} ({1}), policy '{2}'" -f $root, $(if ($rootFound) { 'has apps' } else { 'no apps folder' }), $policy) $(if ($rootFound) { $ok } else { $no })
-        Write-Prov ("  gh               {0}" -f $(if (-not $state.Gh) { 'not found' } elseif ($state.GhLoggedIn) { "$($state.GhVersion), logged in" } else { "$($state.GhVersion), NOT logged in (gh auth login)" })) $(if ($state.Gh -and $state.GhLoggedIn) { $ok } else { $no })
-        Write-Prov ("  sigstore-shell-cli  {0}" -f $(if ($state.Ssc) { "found $($state.SscVersion)" } else { 'not found' })) $(if ($state.Ssc) { $ok } else { $no })
-        Write-Prov ("  native check     {0}" -f $(if (-not $nativeOn) { "off ('scoop config provenance_native true' turns it on)" } elseif ($nativeOk) { 'built in (Sigstore public good roots)' } else { "NOT usable ($($script:NativeSupportWhy))" })) $(if ($nativeOn -and $nativeOk) { $ok } else { $no })
-        Write-Prov ("  github api       {0}" -f $(if ($api.Reachable) { "reachable, $($api.Remaining) of $($api.Limit) requests left, token from $(if ($tokenFrom) { $tokenFrom } else { 'none (unauthenticated)' })" } else { "NOT reachable ($($api.Detail))" })) $(if ($api.Reachable) { $ok } else { 'Red' })
+        Write-StatusRow 'scoop command' $(if ($scoopCmd) { 'found' } else { 'not found (standalone use is fine)' }) $(if ($scoopCmd) { $ok } else { $no })
+        Write-StatusRow 'scoop root' ("{0} ({1}), policy '{2}'" -f $root, $(if ($rootFound) { 'has apps' } else { 'no apps folder' }), $policy) $(if ($rootFound) { $ok } else { $no })
+        Write-StatusRow 'gh' $(if (-not $state.Gh) { 'not found' } elseif ($state.GhLoggedIn) { "$($state.GhVersion), logged in" } else { "$($state.GhVersion), NOT logged in (gh auth login)" }) $(if ($state.Gh -and $state.GhLoggedIn) { $ok } else { $no })
+        Write-StatusRow 'sigstore-shell-cli' $(if ($state.Ssc) { "found $($state.SscVersion)" } else { 'not found' }) $(if ($state.Ssc) { $ok } else { $no })
+        Write-StatusRow 'native check' $(if (-not $nativeOn) { "off ('scoop config provenance_native true' turns it on)" } elseif ($nativeOk) { 'built in (Sigstore public good roots)' } else { "NOT usable ($($script:NativeSupportWhy))" }) $(if ($nativeOn -and $nativeOk) { $ok } else { $no })
+        Write-StatusRow 'github api' $(if ($api.Reachable) { "reachable, $($api.Remaining) of $($api.Limit) requests left, token from $(if ($tokenFrom) { $tokenFrom } else { 'none (unauthenticated)' })" } else { "NOT reachable ($($api.Detail))" }) $(if ($api.Reachable) { $ok } else { 'Red' })
         if ($verify) { Write-Prov "  signature checks via $verify" $ok }
         else { Write-Prov '  signature checks: none available, results would be lookups by digest only' $no }
     }
