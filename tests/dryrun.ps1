@@ -569,6 +569,31 @@ Check 'status text: verifier row shows the choice' ($r.Text -match 'verifier\s+g
 $script:NativeOn = $false
 Reset-Verifiers
 
+# ---- check-file: the call a download hook in Scoop makes
+$rgUrl = 'https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip'
+$script:NativeOn = $true
+Reset-Verifiers
+Set-Routes $ripgrepRoutes
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: one line, verified by the native check, exit 0 under enforce' ($r.Code -eq 0 -and $r.Text -match 'provenance: built by BurntSushi/ripgrep, signature verified by native PowerShell check' -and @($r.Text.Trim() -split "`n").Count -eq 1) $r.Text
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--json')
+$cj = $r.Text | ConvertFrom-Json
+Check 'check-file --json: the result object' ($cj.verdict -eq 'attested-by-repo' -and $cj.verified -eq $true -and $cj.repo -eq 'BurntSushi/ripgrep') $r.Text
+$script:NativeOn = $false
+Reset-Verifiers
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: no verifier means exit 2 under enforce' ($r.Code -eq 2 -and $r.Text -match 'signature not verified') $r.Text
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'warn')
+Check 'check-file: the same under warn is exit 0' ($r.Code -eq 0 -and $r.Text -match 'signature not verified') $r.Text
+$r = Run-Cmd @('check-file', 'x.zip', '--url', 'https://example.org/x.zip', '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: a URL that is not a GitHub release is skipped, exit 0' ($r.Code -eq 0 -and $r.Text -match 'provenance: not a GitHub release download URL') $r.Text
+Set-Routes @((Route 'attestations' (New-Resp 404 '{}')))
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: no attestation is a note, exit 0 under enforce' ($r.Code -eq 0 -and $r.Text -match 'provenance: no attestation found') $r.Text
+$r = Run-Cmd @('check-file', 'nofile.zip')
+Check 'check-file: missing options are refused, exit 1' ($r.Code -eq 1 -and $r.Text -match 'needs <file>, --url and --sha256') $r.Text
+Set-Routes $ripgrepRoutes
+
 # ---- status
 function gh { }
 $script:GhHandler = { param($a) if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'gh version 0.0-test'; Stderr = '' } }; return @{ ExitCode = 0; Stdout = 'ok'; Stderr = '' } }

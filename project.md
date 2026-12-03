@@ -313,7 +313,7 @@ inside Scoop; standalone it reads just the first file); install info is `scoop-i
 with `architecture`, `url`, `bucket`; the cache file is `<app>#<version>#<7 hex of the URL's
 sha256><ext>`, which the shim does not rely on (it matches by content hash).
 
-Tested: 128 offline checks, 151 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
+Tested: 135 offline checks, 158 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
 checks need `PROV_TEST_DATA`, see the Makefile) and live runs
 (`make smoke`, `tests/smoke.ps1`) in a throwaway container with PowerShell 7.4.2 on
 Ubuntu 22.04, HTTP and gh replaced by recorded real responses in `tests/fixtures`. The

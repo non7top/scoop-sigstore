@@ -23,6 +23,7 @@ Without Scoop's bucket mechanism, copy `libexec/scoop-provenance.ps1` into the `
 ```
 scoop provenance <app> [-g] [-a] [--json] [--no-receipt] [--policy off|warn|enforce] [--verifier auto|sigstore-shell-cli|gh|native]
 scoop provenance status [--json] [--verifier auto|sigstore-shell-cli|gh|native]
+scoop provenance check-file <file> --url <url> --sha256 <hash> [--json] [--policy off|warn|enforce] [--verifier ...]
 ```
 
 For each file in the app's manifest it looks up the attestation by the manifest's sha256 digest, reads the repo from the signing certificate, and compares it with the repo in the download URL. Verdicts: `attested-by-repo`, `release-attestation-only`, `not-attested`, `mismatch`, `verification-failed`, `error`, `not-applicable`.
@@ -101,6 +102,10 @@ iwr https://raw.githubusercontent.com/non7top/scoop-sigstore/master/libexec/scoo
 
 Do not feed it to `iex`: the script ends with `exit`, which closes the PowerShell session when the text is evaluated that way.
 
+### Checking one file
+
+`check-file` checks a file that is not an installed app yet. It looks the `--sha256` up for the GitHub repo in `--url` and prints one line, for example `provenance: built by BurntSushi/ripgrep, signature verified by native PowerShell check`. `--json` prints the result object instead. The exit code is 2 under `enforce` when the file fails, 1 for missing options, and 0 otherwise. A download hook in Scoop is meant to call it right after Scoop's own hash check.
+
 ## Policy
 
 `scoop config provenance off|warn|enforce` (default `off`). The command always runs when called by hand. The policy only decides the exit code: 2 under `enforce` when a file is a mismatch, verification-failed, or attested but not checked by any verifier. `provenance_strict` makes lookup errors fail under `enforce`. `provenance_require` makes files without an attestation by the repo fail under `enforce`.
@@ -114,7 +119,7 @@ make test     # offline, in a throwaway PowerShell container
 make smoke    # live GitHub API calls, unauthenticated
 ```
 
-`make test` runs 128 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
+`make test` runs 135 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
 
 ## Audit and plan
 
