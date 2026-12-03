@@ -9,6 +9,9 @@
 #       --json         Print the receipt as JSON instead of text
 #       --no-receipt   Do not write provenance.json
 #       --policy <p>   Override the 'provenance' config value (off|warn|enforce)
+#       --verifier <v> Choose the signature check: auto (default), sigstore-shell-cli, gh or native.
+#                      Overrides the 'provenance_verifier' config value. A named verifier is the only
+#                      one used; if it cannot run, the file stays unverified.
 #
 # 'status' reports PowerShell, gh, sigstore-shell-cli, the API token and rate limit; exit 0 when a
 # verifier is ready and the GitHub API answers, 1 otherwise. The file also runs without scoop.
@@ -21,10 +24,10 @@
 # 'provenance_strict' true: lookup errors fail under 'enforce'. 'provenance_require' true: files
 # without an attestation by the repo fail under 'enforce'. 'provenance_native' false: no built-in check.
 #
-# Signatures are checked by sigstore-shell-cli, else gh attestation verify, on the cached download,
-# and otherwise by a built-in PowerShell check of the attestation bundle against the manifest digest
-# ('scoop config provenance_native false' turns that off). Without any of them the result is a lookup
-# by digest and says so.
+# With the default verifier 'auto', signatures are checked by sigstore-shell-cli, else gh attestation
+# verify, on the cached download, and otherwise by a built-in PowerShell check of the attestation bundle
+# against the manifest digest ('scoop config provenance_native false' turns that off). Without any of
+# them the result is a lookup by digest and says so. 'provenance_verifier' or --verifier picks one.
 
 Set-StrictMode -Version 2.0
 
@@ -34,6 +37,7 @@ $script:HttpClient = $null
 $script:Token = $null
 $script:TokenResolved = $false
 $script:Verifier = $null
+$script:VerifierChoice = 'auto'
 
 function Write-Prov([string]$Text, [string]$Color) {
     if ($Color) { Write-Host $Text -ForegroundColor $Color } else { Write-Host $Text }
@@ -99,7 +103,7 @@ function Get-CacheDir([string]$ScoopRoot) {
 }
 
 function Read-Args($Argv) {
-    $o = @{ App = $null; Global = $false; All = $false; Json = $false; NoReceipt = $false; Policy = $null; Help = $false; Bad = $null }
+    $o = @{ App = $null; Global = $false; All = $false; Json = $false; NoReceipt = $false; Policy = $null; Verifier = $null; Help = $false; Bad = $null }
     $list = @($Argv)
     for ($i = 0; $i -lt $list.Count; $i++) {
         $a = [string]$list[$i]
@@ -109,6 +113,8 @@ function Read-Args($Argv) {
             '^--json$' { $o.Json = $true; break }
             '^--no-receipt$' { $o.NoReceipt = $true; break }
             '^(-h|--help|/\?)$' { $o.Help = $true; break }
+            '^--verifier=(.*)$' { $o.Verifier = $Matches[1]; break }
+            '^--verifier$' { if ($i + 1 -lt $list.Count) { $i++; $o.Verifier = [string]$list[$i] } else { $o.Bad = '--verifier needs a value' }; break }
             '^--policy=(.*)$' { $o.Policy = $Matches[1]; break }
             '^--policy$' { if ($i + 1 -lt $list.Count) { $i++; $o.Policy = [string]$list[$i] } else { $o.Bad = '--policy needs a value' }; break }
             '^-' { $o.Bad = "unknown option '$a'"; break }
@@ -119,8 +125,8 @@ function Read-Args($Argv) {
 }
 
 function Show-Usage {
-    Write-Prov 'Usage: scoop provenance <app> [-g|--global] [-a|--all] [--json] [--no-receipt] [--policy off|warn|enforce]'
-    Write-Prov '       scoop provenance status [--json]'
+    Write-Prov 'Usage: scoop provenance <app> [-g|--global] [-a|--all] [--json] [--no-receipt] [--policy off|warn|enforce] [--verifier auto|sigstore-shell-cli|gh|native]'
+    Write-Prov '       scoop provenance status [--json] [--verifier auto|sigstore-shell-cli|gh|native]'
 }
 
 # ---------------------------------------------------------------- external programs and HTTP
@@ -830,6 +836,19 @@ function Test-NativeEnabled {
     return (ConvertTo-Bool (Get-ProvConfig 'provenance_native' $true))
 }
 
+function Resolve-VerifierChoice($Override) {
+    $v = if ($Override) { [string]$Override } else { [string](Get-ProvConfig 'provenance_verifier' 'auto') }
+    $v = $v.Trim().ToLowerInvariant()
+    if ($v -in 'auto', 'sigstore-shell-cli', 'gh', 'native') { return $v }
+    return $null
+}
+
+function Test-NativeWanted {
+    if ($script:VerifierChoice -eq 'native') { return $true }
+    if ($script:VerifierChoice -eq 'auto') { return (Test-NativeEnabled) }
+    return $false
+}
+
 # ---------------------------------------------------------------- lookup and verdict
 
 function Get-Attestations([string]$Repo, [string]$Sha256) {
@@ -954,11 +973,21 @@ function New-FileVerification {
     return @{ Ran = $false; Ok = $false; Unavailable = $false; Backend = $null; BackendVersion = $null; Detail = ''; CertRepo = $null; Workflow = $null; Commit = $null; Ref = $null; SignedAt = $null }
 }
 
+function New-MissingVerifier([string]$Backend, [string]$Why) {
+    $r = New-FileVerification
+    $r.Ran = $true; $r.Backend = $Backend; $r.Unavailable = $true; $r.Detail = $Why
+    return $r
+}
+
 function Invoke-FileVerification($Descriptor, [string]$Path) {
     $state = Get-VerifierState
+    $choice = $script:VerifierChoice
     $ghReady = $state.Gh -and $state.GhLoggedIn
     $r = New-FileVerification
-    if ($state.Ssc) {
+    if ($choice -eq 'native') { return $r }
+    if ($choice -eq 'sigstore-shell-cli' -and -not $state.Ssc) { return (New-MissingVerifier 'sigstore-shell-cli' 'sigstore-shell-cli is not installed') }
+    if ($choice -eq 'gh' -and -not $ghReady) { return (New-MissingVerifier 'gh attestation verify' $(if ($state.Gh) { 'gh is not logged in (run: gh auth login)' } else { 'gh is not installed' })) }
+    if ($state.Ssc -and $choice -in 'auto', 'sigstore-shell-cli') {
         $r.Ran = $true; $r.Backend = 'sigstore-shell-cli'; $r.BackendVersion = $state.SscVersion
         $s = Invoke-Ssc @('verify', $Path, '--repo', $Descriptor.Repo)
         if ($s.ExitCode -eq 0) { $r.Ok = $true }
@@ -966,10 +995,10 @@ function Invoke-FileVerification($Descriptor, [string]$Path) {
             $r.Detail = "exit $($s.ExitCode): " + (Get-FirstLines ($s.Stdout + "`n" + $s.Stderr) 2)
             if ($s.ExitCode -notin 11, 13) { $r.Unavailable = $true }
         }
-        if (-not ($r.Unavailable -and $ghReady)) { return $r }
+        if (-not ($r.Unavailable -and $ghReady -and $choice -eq 'auto')) { return $r }
         $r = New-FileVerification
     }
-    if ($ghReady) {
+    if ($ghReady -and $choice -in 'auto', 'gh') {
         $r.Ran = $true; $r.Backend = 'gh attestation verify'; $r.BackendVersion = $state.GhVersion
         $g = Invoke-Gh @('attestation', 'verify', $Path, '--repo', $Descriptor.Repo, '--format', 'json')
         if ($g.ExitCode -eq 0) {
@@ -1033,7 +1062,7 @@ function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, 
                 $res.detail = (($res.detail, "$($v.Backend) failed: $($v.Detail)") | Where-Object { $_ }) -join '; '
             }
         }
-        if (-not $res.verified -and $res.verdict -eq 'attested-by-repo' -and (Test-NativeEnabled)) {
+        if (-not $res.verified -and $res.verdict -eq 'attested-by-repo' -and (Test-NativeWanted)) {
             $n = Invoke-NativeVerification $look.Bundles $Descriptor.Sha256 $look.CertRepo
             if ($n.State -eq 'verified') {
                 $res.verified = $true; $res.file_checked = [bool]$cached.Path
@@ -1049,7 +1078,7 @@ function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, 
         if ($v.Ran -and $v.Unavailable -and -not $res.verified -and $res.verdict -eq 'attested-by-repo') {
             $res.detail = (($res.detail, "$($v.Backend) could not check the file, so it is not verified ($($v.Detail))") | Where-Object { $_ }) -join '; '
         }
-    } elseif ($look.Verdict -eq 'release-attestation-only' -and $cached.Path) {
+    } elseif ($look.Verdict -eq 'release-attestation-only' -and $cached.Path -and $script:VerifierChoice -in 'auto', 'gh') {
         $v = Invoke-ReleaseVerification $Descriptor $cached.Path
         if ($v.Ran) {
             $res.backend = 'gh release verify-asset'; $res.backend_version = (Get-VerifierState).GhVersion
@@ -1180,7 +1209,11 @@ function Invoke-Status($Opts) {
     $policy = [string](Get-ProvConfig 'provenance' 'off')
     $nativeOn = Test-NativeEnabled
     $nativeOk = Test-NativeSupport
-    $verify = if ($state.Ssc) { 'sigstore-shell-cli' } elseif ($state.Gh -and $state.GhLoggedIn) { 'gh attestation verify' } elseif ($nativeOn -and $nativeOk) { 'native PowerShell check' } else { $null }
+    $choice = $script:VerifierChoice
+    if ($choice -eq 'sigstore-shell-cli') { $verify = if ($state.Ssc) { 'sigstore-shell-cli' } else { $null } }
+    elseif ($choice -eq 'gh') { $verify = if ($state.Gh -and $state.GhLoggedIn) { 'gh attestation verify' } else { $null } }
+    elseif ($choice -eq 'native') { $verify = if ($nativeOk) { 'native PowerShell check' } else { $null } }
+    else { $verify = if ($state.Ssc) { 'sigstore-shell-cli' } elseif ($state.Gh -and $state.GhLoggedIn) { 'gh attestation verify' } elseif ($nativeOn -and $nativeOk) { 'native PowerShell check' } else { $null } }
 
     $api = @{ Reachable = $false; Limit = $null; Remaining = $null; Detail = $null }
     $resp = Invoke-Http 'https://api.github.com/rate_limit' $true
@@ -1200,6 +1233,7 @@ function Invoke-Status($Opts) {
         scoop = [ordered]@{ command_found = $scoopCmd; root = $root; root_has_apps = $rootFound; provenance_policy = $policy }
         gh = [ordered]@{ found = $state.Gh; version = $state.GhVersion; logged_in = $state.GhLoggedIn }
         sigstore_shell_cli = [ordered]@{ found = $state.Ssc; version = $state.SscVersion }
+        verifier_choice = $choice
         native_check = [ordered]@{ enabled = $nativeOn; usable = $nativeOk; detail = $script:NativeSupportWhy }
         api_token = $tokenFrom
         github_api = [ordered]@{ reachable = $api.Reachable; limit = $api.Limit; remaining = $api.Remaining; detail = $api.Detail }
@@ -1212,8 +1246,9 @@ function Invoke-Status($Opts) {
         Write-Prov "scoop-provenance $($script:ToolVersion) on PowerShell $psv ($edition)"
         Write-StatusRow 'scoop command' $(if ($scoopCmd) { 'found' } else { 'not found (standalone use is fine)' }) $(if ($scoopCmd) { $ok } else { $no })
         Write-StatusRow 'scoop root' ("{0} ({1}), policy '{2}'" -f $root, $(if ($rootFound) { 'has apps' } else { 'no apps folder' }), $policy) $(if ($rootFound) { $ok } else { $no })
-        Write-StatusRow 'gh' $(if (-not $state.Gh) { 'not found' } elseif ($state.GhLoggedIn) { "$($state.GhVersion), logged in" } else { "$($state.GhVersion), NOT logged in (gh auth login)" }) $(if ($state.Gh -and $state.GhLoggedIn) { $ok } else { $no })
+        Write-StatusRow 'verifier' $(if ($choice -eq 'auto') { 'auto: sigstore-shell-cli, then gh, then the native check' } else { "$choice only" }) $ok
         Write-StatusRow 'sigstore-shell-cli' $(if ($state.Ssc) { "found $($state.SscVersion)" } else { 'not found' }) $(if ($state.Ssc) { $ok } else { $no })
+        Write-StatusRow 'gh' $(if (-not $state.Gh) { 'not found' } elseif ($state.GhLoggedIn) { "$($state.GhVersion), logged in" } else { "$($state.GhVersion), NOT logged in (gh auth login)" }) $(if ($state.Gh -and $state.GhLoggedIn) { $ok } else { $no })
         Write-StatusRow 'native check' $(if (-not $nativeOn) { "off ('scoop config provenance_native true' turns it on)" } elseif ($nativeOk) { 'built in (Sigstore public good roots)' } else { "NOT usable ($($script:NativeSupportWhy))" }) $(if ($nativeOn -and $nativeOk) { $ok } else { $no })
         Write-StatusRow 'github api' $(if ($api.Reachable) { "reachable, $($api.Remaining) of $($api.Limit) requests left, token from $(if ($tokenFrom) { $tokenFrom } else { 'none (unauthenticated)' })" } else { "NOT reachable ($($api.Detail))" }) $(if ($api.Reachable) { $ok } else { 'Red' })
         if ($verify) { Write-Prov "  signature checks via $verify" $ok }
@@ -1226,6 +1261,14 @@ function Invoke-Status($Opts) {
 function Invoke-Provenance($Argv) {
     $o = Read-Args $Argv
     if ($o.Help) { Show-Usage; return 0 }
+    $choice = Resolve-VerifierChoice $o.Verifier
+    if (-not $choice) {
+        $given = if ($o.Verifier) { $o.Verifier } else { [string](Get-ProvConfig 'provenance_verifier' 'auto') }
+        Write-Prov "scoop provenance: unknown verifier '$given'. Use auto, sigstore-shell-cli, gh or native." 'Red'
+        Show-Usage
+        return 1
+    }
+    $script:VerifierChoice = $choice
     if ($o.App -eq 'status' -and -not $o.Bad) { return Invoke-Status $o }
     if ($o.Bad -or -not $o.App) {
         $why = if ($o.Bad) { $o.Bad } else { '<app> missing' }

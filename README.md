@@ -21,8 +21,8 @@ Without Scoop's bucket mechanism, copy `libexec/scoop-provenance.ps1` into the `
 ## Use
 
 ```
-scoop provenance <app> [-g] [-a] [--json] [--no-receipt] [--policy off|warn|enforce]
-scoop provenance status [--json]
+scoop provenance <app> [-g] [-a] [--json] [--no-receipt] [--policy off|warn|enforce] [--verifier auto|sigstore-shell-cli|gh|native]
+scoop provenance status [--json] [--verifier auto|sigstore-shell-cli|gh|native]
 ```
 
 For each file in the app's manifest it looks up the attestation by the manifest's sha256 digest, reads the repo from the signing certificate, and compares it with the repo in the download URL. Verdicts: `attested-by-repo`, `release-attestation-only`, `not-attested`, `mismatch`, `verification-failed`, `error`, `not-applicable`.
@@ -44,7 +44,13 @@ What it does not do:
 - It does not check the certificate transparency SCT, RFC 3161 timestamps or Rekor v2 entries, and not GitHub's own release attestations. Bundles that need those are reported as not verifiable here, not as failed.
 - It needs .NET Framework 4.7 or later on Windows PowerShell 5.1 (not run there yet).
 
-`scoop config provenance_native false` turns it off.
+`scoop config provenance_native false` turns it off for the default `auto` choice.
+
+### Choosing the verifier
+
+`--verifier <name>` picks one method for this run, and `scoop config provenance_verifier <name>` sets it for every run. The option wins over the config value. The names are `auto` (the default: the order above), `sigstore-shell-cli`, `gh` and `native`.
+
+A named verifier is the only one used. If it cannot run (not installed, `gh` not logged in, no cached file for the two that need one), the file stays unverified and the output says why, and `enforce` fails it. `native` runs even when `provenance_native` is false. An unknown name is refused with exit 1. `gh release verify-asset`, used for release-only attestations, runs only with `auto` or `gh`.
 
 `scoop provenance status` reports which tools are found, whether the built-in check is usable, where the API token comes from, and the GitHub API rate limit. It also runs without Scoop.
 
@@ -59,7 +65,7 @@ make test     # offline, in a throwaway PowerShell container
 make smoke    # live GitHub API calls, unauthenticated
 ```
 
-`make test` runs 119 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
+`make test` runs 128 checks. Setting `PROV_TEST_DATA`, `PROV_TEST_RG_ZIP` and `PROV_TEST_GG_MSI` (see the Makefile) adds the checks that need real downloads.
 
 ## Audit and plan
 

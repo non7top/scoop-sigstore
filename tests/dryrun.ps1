@@ -347,6 +347,22 @@ if ($zip -and (Test-Path $zip)) {
     $script:GhCalls = @(); Reset-Verifiers
     $r = Run-Cmd @('ripgrep', '--no-receipt')
     Check 'sigstore-shell-cli exit 13 with gh logged in: no second opinion from gh, verification-failed' (@($script:GhCalls | Where-Object { $_[0] -eq 'attestation' }).Count -eq 0 -and $r.Text -match 'verification-failed') $r.Text
+
+    # choosing the verifier
+    $script:GhLogin = 0
+    $script:SscHandler = { param($a) $script:SscCalls += ,$a; if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 0; Stdout = 'ok'; Stderr = '' } }
+    $script:SscCalls = @(); $script:GhCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt', '--verifier', 'gh')
+    Check 'verifier gh: sigstore-shell-cli is not called, gh verifies' (@($script:SscCalls | Where-Object { $_[0] -eq 'verify' }).Count -eq 0 -and $r.Text -match 'signature verified by gh attestation verify') $r.Text
+    $script:SscHandler = { param($a) $script:SscCalls += ,$a; if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 12; Stdout = 'LOOKUP FAILED'; Stderr = '' } }
+    $script:SscCalls = @(); $script:GhCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt', '--verifier=sigstore-shell-cli', '--policy', 'enforce')
+    Check 'verifier sigstore-shell-cli: no fall back to gh when it cannot check, enforce exits 2' (@($script:GhCalls | Where-Object { $_[0] -eq 'attestation' }).Count -eq 0 -and $r.Text -match 'could not check' -and $r.Text -notmatch 'verified by gh' -and $r.Code -eq 2) $r.Text
+    $script:GhLogin = 1
+    $script:SscCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt', '--verifier', 'gh')
+    Check 'verifier gh: not logged in is said, nothing else is tried' (@($script:SscCalls | Where-Object { $_[0] -eq 'verify' }).Count -eq 0 -and $r.Text -match 'gh is not logged in' -and $r.Text -notmatch 'signature verified') $r.Text
+    $script:GhLogin = 0
     Remove-Item function:\sigstore-shell-cli
     Remove-Item (Join-Path $cache 'ripgrep#16.0.0#abc1234.zip')
 } else {
@@ -484,6 +500,42 @@ Set-Routes $ripgrepRoutes
 $r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
 Check 'native run: unknown root keeps the lookup verdict, says why, enforce exits 2' ($r.Code -eq 2 -and $r.Text -match 'attested-by-repo' -and $r.Text -match 'native check could not verify it' -and $r.Text -match 'signature not verified') $r.Text
 $script:NativeTrust.Fulcio = $savedFulcio
+$script:NativeOn = $false
+Reset-Verifiers
+
+# choosing the verifier: native runs when asked even if the config switch is off, others skip it
+$script:NativeOn = $false
+Reset-Verifiers
+Set-Routes $ripgrepRoutes
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce', '--verifier', 'native')
+Check 'verifier native: runs with provenance_native off, exit 0 under enforce' ($r.Code -eq 0 -and $r.Text -match 'signature verified by native PowerShell check') $r.Text
+$script:NativeOn = $true
+Reset-Verifiers
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce', '--verifier', 'gh')
+Check 'verifier gh: native check is not used as a fallback, enforce exits 2' ($r.Code -eq 2 -and $r.Text -notmatch 'native PowerShell check' -and $r.Text -match 'signature not verified') $r.Text
+New-Item -ItemType Directory -Force (Join-Path $env:XDG_CONFIG_HOME 'scoop') | Out-Null
+'{"provenance_verifier":"gh"}' | Set-Content (Join-Path (Join-Path $env:XDG_CONFIG_HOME 'scoop') 'config.json')
+Reset-Verifiers
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+Check 'verifier from the config file: gh only, so no native check' ($r.Code -eq 2 -and $r.Text -notmatch 'native PowerShell check') $r.Text
+$r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce', '--verifier', 'native')
+Check 'verifier option overrides the config file' ($r.Code -eq 0 -and $r.Text -match 'signature verified by native PowerShell check') $r.Text
+Remove-Item (Join-Path (Join-Path $env:XDG_CONFIG_HOME 'scoop') 'config.json')
+$r = Run-Cmd @('ripgrep', '--verifier', 'bogus')
+Check 'verifier: an unknown name is refused with exit 1' ($r.Code -eq 1 -and $r.Text -match "unknown verifier 'bogus'") $r.Text
+$r = Run-Cmd @('ripgrep', '--verifier')
+Check 'verifier: a missing value is refused with exit 1' ($r.Code -eq 1 -and $r.Text -match '--verifier needs a value') $r.Text
+$script:NativeOn = $true
+Reset-Verifiers
+Set-Routes @((Route 'api.github.com/rate_limit' (New-Resp 200 '{"resources":{"core":{"limit":60,"remaining":59}}}')))
+$r = Run-Cmd @('status', '--json', '--verifier', 'gh')
+$sj2 = $r.Text | ConvertFrom-Json
+Check 'status --verifier gh: choice shown, gh is the verifier, exit 0' ($sj2.verifier_choice -eq 'gh' -and $sj2.signature_verification -eq 'gh attestation verify' -and $r.Code -eq 0) $r.Text
+$r = Run-Cmd @('status', '--json', '--verifier', 'sigstore-shell-cli')
+$sj3 = $r.Text | ConvertFrom-Json
+Check 'status --verifier sigstore-shell-cli: not installed, so no verifier, exit 1' ($sj3.verifier_choice -eq 'sigstore-shell-cli' -and $null -eq $sj3.signature_verification -and $r.Code -eq 1) $r.Text
+$r = Run-Cmd @('status', '--verifier', 'gh')
+Check 'status text: verifier row shows the choice' ($r.Text -match 'verifier\s+gh only') $r.Text
 $script:NativeOn = $false
 Reset-Verifiers
 
