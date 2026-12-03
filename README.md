@@ -2,7 +2,7 @@
 
 `scoop provenance <app>` checks which GitHub repo built the files an installed Scoop app was downloaded from. It uses the Sigstore build attestations that publishers already create on GitHub, so it needs no change by publishers and no change to Scoop.
 
-Status: early. The offline tests pass on Linux with PowerShell 7. On Windows PowerShell 5.1 with a real Scoop install, `scoop provenance status` and `scoop provenance ripgrep` (verified by `sigstore-shell-cli`, no token, no `gh`) have each run once. The built-in check has run only on Linux with PowerShell 7, not on Windows. Other apps, `gh` as the verifier, PowerShell 7 and the policy settings have not been run on Windows.
+Status: early. The offline tests pass on Linux with PowerShell 7. On Windows PowerShell 5.1 with a real Scoop install, `scoop provenance status` and `scoop provenance ripgrep` (verified by `sigstore-shell-cli`, no token, no `gh`) have each run once. The built-in check has verified files only on Linux with PowerShell 7; on the Windows test machine `status` reports it as usable, and no Windows run that verified a file with it is recorded here. Other apps, `gh` as the verifier, PowerShell 7 and the policy settings have not been run on Windows.
 
 ## Install
 
@@ -26,6 +26,25 @@ scoop provenance status [--json] [--verifier auto|sigstore-shell-cli|gh|native]
 ```
 
 For each file in the app's manifest it looks up the attestation by the manifest's sha256 digest, reads the repo from the signing certificate, and compares it with the repo in the download URL. Verdicts: `attested-by-repo`, `release-attestation-only`, `not-attested`, `mismatch`, `verification-failed`, `error`, `not-applicable`.
+
+Example (the check of an installed ripgrep):
+
+```
+> scoop provenance ripgrep
+Provenance of ripgrep 16.0.0 (policy: off)
+
+attested-by-repo: built by the repo named in the download URL
+  file       ripgrep-16.0.0-x86_64-pc-windows-msvc.zip [64bit]
+  built by   BurntSushi/ripgrep (the repo in the URL)
+  workflow   .github/workflows/release.yml @ refs/tags/16.0.0
+  commit     669cb4c
+  signed at  2026-11-22T22:56:46Z
+  status     signature verified by sigstore-shell-cli
+
+Receipt: C:\Users\you\scoop\apps\ripgrep\16.0.0\provenance.json
+```
+
+Most apps print `not-attested`: the repo has not published an attestation for that file. That is not a sign the file is bad. `mismatch` and `verification-failed` are the ones to look at.
 
 A lookup by digest alone does not verify a signature. The signature is verified by a verifier, and the result then says `verified`. Without any verifier the output says "lookup by digest, signature not verified".
 
@@ -52,11 +71,41 @@ What it does not do:
 
 A named verifier is the only one used. If it cannot run (not installed, `gh` not logged in, no cached file for the two that need one), the file stays unverified and the output says why, and `enforce` fails it. `native` runs even when `provenance_native` is false. An unknown name is refused with exit 1. `gh release verify-asset`, used for release-only attestations, runs only with `auto` or `gh`.
 
-`scoop provenance status` reports which tools are found, whether the built-in check is usable, where the API token comes from, and the GitHub API rate limit. It also runs without Scoop.
+`scoop provenance status` reports which tools are found, whether the built-in check is usable, where the API token comes from, and the GitHub API rate limit. It also runs without Scoop. Example:
+
+```
+> scoop provenance status
+scoop-provenance 0.2.0 on PowerShell 5.1.26100.9818 (Desktop)
+  scoop command        found
+  scoop root           C:\Users\you\scoop (has apps), policy 'off'
+  verifier             auto: sigstore-shell-cli, then gh, then the native check
+  sigstore-shell-cli   found sigstore-shell-cli 0.4.2
+  gh                   not found
+  native check         built in (Sigstore public good roots)
+  github api           reachable, 53 of 60 requests left, token from none (unauthenticated)
+  signature checks via sigstore-shell-cli
+```
+
+The GitHub API allows 60 requests an hour without a token. A token from `GH_TOKEN`, `GITHUB_TOKEN` or a logged-in `gh` raises that.
+
+### Try it without installing
+
+Download the script and run it as a file:
+
+```
+$f = "$env:TEMP\scoop-provenance.ps1"
+iwr https://raw.githubusercontent.com/non7top/scoop-sigstore/master/libexec/scoop-provenance.ps1 -OutFile $f
+& $f status
+& $f ripgrep
+```
+
+Do not feed it to `iex`: the script ends with `exit`, which closes the PowerShell session when the text is evaluated that way.
 
 ## Policy
 
 `scoop config provenance off|warn|enforce` (default `off`). The command always runs when called by hand. The policy only decides the exit code: 2 under `enforce` when a file is a mismatch, verification-failed, or attested but not checked by any verifier. `provenance_strict` makes lookup errors fail under `enforce`. `provenance_require` makes files without an attestation by the repo fail under `enforce`.
+
+Exit codes: 0 when the check ran; 1 for a usage error, an app that is not installed, an unknown verifier, or `status` with no usable verifier or an unreachable GitHub API; 2 only under `enforce`, for the cases above.
 
 ## Tests
 
