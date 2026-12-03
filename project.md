@@ -313,7 +313,7 @@ inside Scoop; standalone it reads just the first file); install info is `scoop-i
 with `architecture`, `url`, `bucket`; the cache file is `<app>#<version>#<7 hex of the URL's
 sha256><ext>`, which the shim does not rely on (it matches by content hash).
 
-Tested: 81 offline checks, 98 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
+Tested: 128 offline checks, 151 with the cached-file backend tests (`make test`, `tests/dryrun.ps1`; the extra
 checks need `PROV_TEST_DATA`, see the Makefile) and live runs
 (`make smoke`, `tests/smoke.ps1`) in a throwaway container with PowerShell 7.4.2 on
 Ubuntu 22.04, HTTP and gh replaced by recorded real responses in `tests/fixtures`. The
@@ -344,6 +344,26 @@ then `scoop provenance ripgrep` gave attested-by-repo for the 64bit zip, workflo
 refs/tags/16.0.0, commit 669cb4c, "signature verified by sigstore-shell-cli", and wrote
 `apps\ripgrep\16.0.0\provenance.json`. So the cached download, the `current` junction and
 `sigstore-shell-cli verify` on a real file work on Windows.
+
+Native check (written 2026-12-02, `Test-NativeBundle` and the functions above it in the script): the shim verifies
+the bundle it already downloaded, in PowerShell and .NET only, so a Windows machine with neither gh nor
+sigstore-shell-cli, and no cached file, still gets a signature check (phase 0 for the shim; the audit
+script is unchanged). Steps: leaf certificate chain to the built-in Fulcio CAs checked by hand (DER split
+of the certificate, issuer name match, ECDSA signature, CA flag, validity at the logged time); Rekor v1
+signed entry timestamp over {body, integratedTime, logID, logIndex}; the log entry body (dsse 0.0.1) must carry the
+same payload hash, signature and certificate; inclusion proof (RFC 9162) and checkpoint signature when
+present; DSSE PAE signature with the leaf key; statement subject contains the sha256 and the predicate is
+SLSA provenance; key usage, code signing EKU and issuer https://token.actions.githubusercontent.com. Verdict
+states: verified, failed (a check that ran did not pass), unavailable (cannot judge: unknown CA or log key,
+no signed entry timestamp, other entry kinds, GitHub release attestations, exceptions). Unavailable keeps the
+lookup verdict and, like no verifier, fails `enforce`. Trust anchors (Rekor v1 key, two Fulcio chains) were
+copied from `gh attestation trusted-root` (gh checks it through TUF) on 2026-12-02; the script has no TUF
+client, so a rotation needs a new script. Not done: SCT check, RFC 3161 timestamps, Rekor v2 (ed25519 is not in
+.NET Framework), GitHub's own CA and TSA. `scoop config provenance_native false` disables it. Without a cached
+file the result is a signature on the manifest digest; the receipt has `file_checked` false then. Run so far:
+the 119 offline checks in the container (PowerShell 7 on Linux), including the real ripgrep and cli/cli bundles
+and changes to each signed part; not run on Windows PowerShell 5.1, where .NET Framework 4.7 is needed for
+`ECDsa.Create(ECParameters)`.
 
 Packaging: this repo is also a Scoop bucket. `release.yml` attaches `scoop-provenance.ps1` and
 `SHA256SUMS` (both attested and cosign-signed) to each release; `bucket/scoop-provenance.json` copies
