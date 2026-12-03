@@ -32,7 +32,7 @@
 Set-StrictMode -Version 2.0
 
 $script:ToolName = 'scoop-provenance'
-$script:ToolVersion = '0.2.0' # x-release-please-version
+$script:ToolVersion = '0.3.0' # x-release-please-version
 $script:HttpClient = $null
 $script:Token = $null
 $script:TokenResolved = $false

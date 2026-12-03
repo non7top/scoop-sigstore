@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0](https://github.com/non7top/scoop-sigstore/compare/v0.2.0...v0.3.0) (2026-12-03)
+
+
+### Features
+
+* **provenance:** choose the verifier with --verifier or provenance_verifier ([8cd61d6](https://github.com/non7top/scoop-sigstore/commit/8cd61d65a30de407333a45e0538a65714cd8f090))
+* **provenance:** try the native check first in auto, then sigstore-shell-cli, then gh ([efe82c5](https://github.com/non7top/scoop-sigstore/commit/efe82c5b250e1610ddcfccb281d549803fb19de4))
+* **provenance:** verify the attestation bundle natively in PowerShell ([fe0138f](https://github.com/non7top/scoop-sigstore/commit/fe0138fe73f800268e956e369fde221ab4522100))
+* **provenance:** verify the attestation bundle natively in PowerShell ([81df76c](https://github.com/non7top/scoop-sigstore/commit/81df76c932cddb0ba473454681d237c568544808))
+
+
+### Bug Fixes
+
+* **provenance:** align the status rows to one label width ([9267080](https://github.com/non7top/scoop-sigstore/commit/926708018946f4a0b987fac762f3972317992146))
+* **provenance:** print one labelled block per file ([45ffd46](https://github.com/non7top/scoop-sigstore/commit/45ffd46b22f72eb0a871d04cb04f273c2aca69b6))
+* **provenance:** print one labelled block per file instead of one long line ([6e8ad44](https://github.com/non7top/scoop-sigstore/commit/6e8ad449e0b404503be2759b9f585f6dd044402c))
+
 ## [0.2.0](https://github.com/non7top/scoop-sigstore/compare/v0.1.0...v0.2.0) (2026-12-02)
 
 
