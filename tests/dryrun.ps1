@@ -503,6 +503,36 @@ $script:NativeTrust.Fulcio = $savedFulcio
 $script:NativeOn = $false
 Reset-Verifiers
 
+# auto order: the native check first, then sigstore-shell-cli on a cached download
+if ($zip -and (Test-Path $zip)) {
+    Copy-Item $zip (Join-Path $cache 'ripgrep#16.0.0#abc1234.zip')
+    function sigstore-shell-cli { }
+    $script:SscHandler = { param($a) $script:SscCalls += ,$a; if ($a[0] -eq '--version') { return @{ ExitCode = 0; Stdout = 'sigstore-shell-cli 0.0-test'; Stderr = '' } }; return @{ ExitCode = 0; Stdout = 'ok'; Stderr = '' } }
+    $script:NativeOn = $true
+    $script:SscCalls = @(); Reset-Verifiers; Set-Routes $ripgrepRoutes
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'auto: the native check goes first and sigstore-shell-cli is not called when it verifies' (@($script:SscCalls | Where-Object { $_[0] -eq 'verify' }).Count -eq 0 -and $r.Text -match 'signature verified by native PowerShell check' -and $r.Text -notmatch 'file not hashed here') $r.Text
+    $fulcioKeep = $script:NativeTrust.Fulcio
+    $script:NativeTrust.Fulcio = @()
+    $script:SscCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt')
+    Check 'auto: when the native check cannot judge, sigstore-shell-cli verifies and the native note is dropped' (@($script:SscCalls | Where-Object { $_[0] -eq 'verify' }).Count -eq 1 -and $r.Text -match 'signature verified by sigstore-shell-cli' -and $r.Text -notmatch 'could not verify it') $r.Text
+    $script:NativeTrust.Fulcio = $fulcioKeep
+    $tamper2 = ($rgJson | ConvertFrom-Json)
+    $tamper2.attestations[0].bundle.dsseEnvelope.signatures[0].sig = Edit-Char $tamper2.attestations[0].bundle.dsseEnvelope.signatures[0].sig 30
+    Set-Routes @(Route "repos/BurntSushi/ripgrep/attestations/sha256:$RG" (New-Resp 200 ($tamper2 | ConvertTo-Json -Depth 20)))
+    $script:SscCalls = @(); Reset-Verifiers
+    $r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
+    Check 'auto: a failed native check is final, the file verifiers are not asked, exit 2' (@($script:SscCalls | Where-Object { $_[0] -eq 'verify' }).Count -eq 0 -and $r.Text -match 'verification-failed' -and $r.Code -eq 2) $r.Text
+    Remove-Item function:\sigstore-shell-cli
+    Remove-Item (Join-Path $cache 'ripgrep#16.0.0#abc1234.zip')
+    $script:NativeOn = $false
+    Set-Routes $ripgrepRoutes
+    Reset-Verifiers
+} else {
+    Skip 'auto order with a cached download' 'PROV_TEST_RG_ZIP not set'
+}
+
 # choosing the verifier: native runs when asked even if the config switch is off, others skip it
 $script:NativeOn = $false
 Reset-Verifiers

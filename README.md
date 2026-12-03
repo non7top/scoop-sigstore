@@ -39,7 +39,7 @@ attested-by-repo: built by the repo named in the download URL
   workflow   .github/workflows/release.yml @ refs/tags/16.0.0
   commit     669cb4c
   signed at  2026-11-22T22:56:46Z
-  status     signature verified by sigstore-shell-cli
+  status     signature verified by native PowerShell check
 
 Receipt: C:\Users\you\scoop\apps\ripgrep\16.0.0\provenance.json
 ```
@@ -49,9 +49,9 @@ Most apps print `not-attested`: the repo has not published an attestation for th
 A lookup by digest alone does not verify a signature. The signature is verified by a verifier, and the result then says `verified`. Without any verifier the output says "lookup by digest, signature not verified".
 
 Verifiers, tried in this order:
+- The built-in PowerShell check, which needs nothing installed and no cached file. If it verifies, that is the result. If it finds the signature does not verify, that is final and the others are not asked. If it cannot judge (a root it does not know, a release attestation, a bundle type it does not handle), the next one runs.
 - `sigstore-shell-cli` (https://github.com/non7top/sigstore-shell), which needs no login. It runs only on a download that is still in the Scoop cache. If it could not check the file and `gh` is logged in, `gh attestation verify` runs next.
 - `gh attestation verify`, which needs `gh auth login` and also needs the cached file.
-- The built-in PowerShell check, which needs nothing installed and no cached file. It runs when the two above did not verify the file or are not there.
 
 ### Built-in check
 
@@ -63,7 +63,7 @@ What it does not do:
 - It does not check the certificate transparency SCT, RFC 3161 timestamps or Rekor v2 entries, and not GitHub's own release attestations. Bundles that need those are reported as not verifiable here, not as failed.
 - It needs .NET Framework 4.7 or later on Windows PowerShell 5.1 (not run there yet).
 
-`scoop config provenance_native false` turns it off for the default `auto` choice.
+`scoop config provenance_native false` turns it off for the default `auto` choice, which then starts with `sigstore-shell-cli`.
 
 ### Choosing the verifier
 
@@ -78,12 +78,12 @@ A named verifier is the only one used. If it cannot run (not installed, `gh` not
 scoop-provenance 0.2.0 on PowerShell 5.1.26100.9818 (Desktop)
   scoop command        found
   scoop root           C:\Users\you\scoop (has apps), policy 'off'
-  verifier             auto: sigstore-shell-cli, then gh, then the native check
+  verifier             auto: the native check, then sigstore-shell-cli, then gh
+  native check         built in (Sigstore public good roots)
   sigstore-shell-cli   found sigstore-shell-cli 0.4.2
   gh                   not found
-  native check         built in (Sigstore public good roots)
   github api           reachable, 53 of 60 requests left, token from none (unauthenticated)
-  signature checks via sigstore-shell-cli
+  signature checks via native PowerShell check
 ```
 
 The GitHub API allows 60 requests an hour without a token. A token from `GH_TOKEN`, `GITHUB_TOKEN` or a logged-in `gh` raises that.

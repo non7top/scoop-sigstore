@@ -24,10 +24,10 @@
 # 'provenance_strict' true: lookup errors fail under 'enforce'. 'provenance_require' true: files
 # without an attestation by the repo fail under 'enforce'. 'provenance_native' false: no built-in check.
 #
-# With the default verifier 'auto', signatures are checked by sigstore-shell-cli, else gh attestation
-# verify, on the cached download, and otherwise by a built-in PowerShell check of the attestation bundle
-# against the manifest digest ('scoop config provenance_native false' turns that off). Without any of
-# them the result is a lookup by digest and says so. 'provenance_verifier' or --verifier picks one.
+# With the default verifier 'auto', signatures are checked first by a built-in PowerShell check of the
+# attestation bundle against the manifest digest ('scoop config provenance_native false' turns that off),
+# then, on the cached download, by sigstore-shell-cli, then by gh attestation verify. Without any of them
+# the result is a lookup by digest and says so. 'provenance_verifier' or --verifier picks one.
 
 Set-StrictMode -Version 2.0
 
@@ -1050,19 +1050,8 @@ function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, 
     $cached = Find-CachedFile $CacheDir $App $Version $Descriptor.Sha256
     if ($cached.Note) { $res.detail = (($res.detail, $cached.Note) | Where-Object { $_ }) -join '; ' }
     if ($look.Verdict -eq 'attested-by-repo') {
-        $v = New-FileVerification
-        if ($cached.Path) { $v = Invoke-FileVerification $Descriptor $cached.Path }
-        if ($v.Ran) {
-            $res.backend = $v.Backend; $res.backend_version = $v.BackendVersion
-            if ($v.Ok) {
-                $res.verified = $true; $res.file_checked = $true
-                if ($v.CertRepo) { $res.certificate_repo = $v.CertRepo; $res.workflow = $v.Workflow; $res.commit = $v.Commit; $res.ref = $v.Ref; $res.signed_at = $v.SignedAt }
-            } elseif (-not $v.Unavailable) {
-                $res.verdict = 'verification-failed'
-                $res.detail = (($res.detail, "$($v.Backend) failed: $($v.Detail)") | Where-Object { $_ }) -join '; '
-            }
-        }
-        if (-not $res.verified -and $res.verdict -eq 'attested-by-repo' -and (Test-NativeWanted)) {
+        $nativeNote = $null
+        if (Test-NativeWanted) {
             $n = Invoke-NativeVerification $look.Bundles $Descriptor.Sha256 $look.CertRepo
             if ($n.State -eq 'verified') {
                 $res.verified = $true; $res.file_checked = [bool]$cached.Path
@@ -1072,11 +1061,28 @@ function Test-File($Descriptor, [string]$Arch, [string]$CacheDir, [string]$App, 
                 $res.verdict = 'verification-failed'; $res.backend = 'native PowerShell check'
                 $res.detail = (($res.detail, "native check failed: $($n.Detail)") | Where-Object { $_ }) -join '; '
             } else {
-                $res.detail = (($res.detail, "native check could not verify it ($($n.Detail))") | Where-Object { $_ }) -join '; '
+                $nativeNote = "native check could not verify it ($($n.Detail))"
             }
         }
-        if ($v.Ran -and $v.Unavailable -and -not $res.verified -and $res.verdict -eq 'attested-by-repo') {
-            $res.detail = (($res.detail, "$($v.Backend) could not check the file, so it is not verified ($($v.Detail))") | Where-Object { $_ }) -join '; '
+        $v = New-FileVerification
+        if (-not $res.verified -and $res.verdict -eq 'attested-by-repo') {
+            if ($cached.Path) { $v = Invoke-FileVerification $Descriptor $cached.Path }
+            if ($v.Ran) {
+                $res.backend = $v.Backend; $res.backend_version = $v.BackendVersion
+                if ($v.Ok) {
+                    $res.verified = $true; $res.file_checked = $true
+                    if ($v.CertRepo) { $res.certificate_repo = $v.CertRepo; $res.workflow = $v.Workflow; $res.commit = $v.Commit; $res.ref = $v.Ref; $res.signed_at = $v.SignedAt }
+                } elseif (-not $v.Unavailable) {
+                    $res.verdict = 'verification-failed'
+                    $res.detail = (($res.detail, "$($v.Backend) failed: $($v.Detail)") | Where-Object { $_ }) -join '; '
+                }
+            }
+        }
+        if (-not $res.verified -and $res.verdict -eq 'attested-by-repo') {
+            if ($nativeNote) { $res.detail = (($res.detail, $nativeNote) | Where-Object { $_ }) -join '; ' }
+            if ($v.Ran -and $v.Unavailable) {
+                $res.detail = (($res.detail, "$($v.Backend) could not check the file, so it is not verified ($($v.Detail))") | Where-Object { $_ }) -join '; '
+            }
         }
     } elseif ($look.Verdict -eq 'release-attestation-only' -and $cached.Path -and $script:VerifierChoice -in 'auto', 'gh') {
         $v = Invoke-ReleaseVerification $Descriptor $cached.Path
@@ -1213,7 +1219,7 @@ function Invoke-Status($Opts) {
     if ($choice -eq 'sigstore-shell-cli') { $verify = if ($state.Ssc) { 'sigstore-shell-cli' } else { $null } }
     elseif ($choice -eq 'gh') { $verify = if ($state.Gh -and $state.GhLoggedIn) { 'gh attestation verify' } else { $null } }
     elseif ($choice -eq 'native') { $verify = if ($nativeOk) { 'native PowerShell check' } else { $null } }
-    else { $verify = if ($state.Ssc) { 'sigstore-shell-cli' } elseif ($state.Gh -and $state.GhLoggedIn) { 'gh attestation verify' } elseif ($nativeOn -and $nativeOk) { 'native PowerShell check' } else { $null } }
+    else { $verify = if ($nativeOn -and $nativeOk) { 'native PowerShell check' } elseif ($state.Ssc) { 'sigstore-shell-cli' } elseif ($state.Gh -and $state.GhLoggedIn) { 'gh attestation verify' } else { $null } }
 
     $api = @{ Reachable = $false; Limit = $null; Remaining = $null; Detail = $null }
     $resp = Invoke-Http 'https://api.github.com/rate_limit' $true
@@ -1246,10 +1252,10 @@ function Invoke-Status($Opts) {
         Write-Prov "scoop-provenance $($script:ToolVersion) on PowerShell $psv ($edition)"
         Write-StatusRow 'scoop command' $(if ($scoopCmd) { 'found' } else { 'not found (standalone use is fine)' }) $(if ($scoopCmd) { $ok } else { $no })
         Write-StatusRow 'scoop root' ("{0} ({1}), policy '{2}'" -f $root, $(if ($rootFound) { 'has apps' } else { 'no apps folder' }), $policy) $(if ($rootFound) { $ok } else { $no })
-        Write-StatusRow 'verifier' $(if ($choice -eq 'auto') { 'auto: sigstore-shell-cli, then gh, then the native check' } else { "$choice only" }) $ok
+        Write-StatusRow 'verifier' $(if ($choice -eq 'auto') { 'auto: the native check, then sigstore-shell-cli, then gh' } else { "$choice only" }) $ok
+        Write-StatusRow 'native check' $(if (-not $nativeOn) { "off ('scoop config provenance_native true' turns it on)" } elseif ($nativeOk) { 'built in (Sigstore public good roots)' } else { "NOT usable ($($script:NativeSupportWhy))" }) $(if ($nativeOn -and $nativeOk) { $ok } else { $no })
         Write-StatusRow 'sigstore-shell-cli' $(if ($state.Ssc) { "found $($state.SscVersion)" } else { 'not found' }) $(if ($state.Ssc) { $ok } else { $no })
         Write-StatusRow 'gh' $(if (-not $state.Gh) { 'not found' } elseif ($state.GhLoggedIn) { "$($state.GhVersion), logged in" } else { "$($state.GhVersion), NOT logged in (gh auth login)" }) $(if ($state.Gh -and $state.GhLoggedIn) { $ok } else { $no })
-        Write-StatusRow 'native check' $(if (-not $nativeOn) { "off ('scoop config provenance_native true' turns it on)" } elseif ($nativeOk) { 'built in (Sigstore public good roots)' } else { "NOT usable ($($script:NativeSupportWhy))" }) $(if ($nativeOn -and $nativeOk) { $ok } else { $no })
         Write-StatusRow 'github api' $(if ($api.Reachable) { "reachable, $($api.Remaining) of $($api.Limit) requests left, token from $(if ($tokenFrom) { $tokenFrom } else { 'none (unauthenticated)' })" } else { "NOT reachable ($($api.Detail))" }) $(if ($api.Reachable) { $ok } else { 'Red' })
         if ($verify) { Write-Prov "  signature checks via $verify" $ok }
         else { Write-Prov '  signature checks: none available, results would be lookups by digest only' $no }
