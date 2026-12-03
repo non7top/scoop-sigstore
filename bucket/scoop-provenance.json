@@ -1,5 +1,5 @@
 {
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Checks which GitHub repo built the files of an installed app, from their Sigstore attestations (scoop provenance).",
     "homepage": "https://github.com/non7top/scoop-sigstore",
     "license": "Apache-2.0",
@@ -8,8 +8,8 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/non7top/scoop-sigstore/releases/download/v0.2.0/scoop-provenance.ps1",
-            "hash": "026abda5ef473c841f74eebe9c1fad58fb7f87681680502e823d971363ccc235"
+            "url": "https://github.com/non7top/scoop-sigstore/releases/download/v0.3.0/scoop-provenance.ps1",
+            "hash": "7265538b72a1ba746962f03a2e0ac0b99021cd5ec4ec65b8d70be47c7a08876f"
         }
     },
     "post_install": "Copy-Item \"$dir\\scoop-provenance.ps1\" \"$scoopdir\\shims\\scoop-provenance.ps1\" -Force",
