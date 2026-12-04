@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/non7top/scoop-sigstore/compare/v0.3.0...v0.4.0) (2026-12-04)
+
+
+### Features
+
+* **provenance:** add check-file for a download hook ([3a2f465](https://github.com/non7top/scoop-sigstore/commit/3a2f46525f2b66542e408046884a6c6f1efe965b))
+* **provenance:** check-file for a download hook, and verify release bundle files ([1cc119a](https://github.com/non7top/scoop-sigstore/commit/1cc119a3fa0061973961e6d71d17449ed36e38de))
+* **provenance:** read the Scoop token, cache lookups and stop at the API limit ([5f5933d](https://github.com/non7top/scoop-sigstore/commit/5f5933de9bb2d4e76b3f529c4eb6ebe461939f08))
+* **provenance:** read the Scoop token, cache lookups by digest and stop at the API limit ([8437e43](https://github.com/non7top/scoop-sigstore/commit/8437e4308e7d07d211bd45e44dc75c07b625d405))
+* **provenance:** verify the Sigstore bundle a release ships next to the asset ([aac44ad](https://github.com/non7top/scoop-sigstore/commit/aac44ad71d2edadc685b46f5db9b74bd6f5790de))
+
 ## [0.3.0](https://github.com/non7top/scoop-sigstore/compare/v0.2.0...v0.3.0) (2026-12-03)
 
 
