@@ -484,6 +484,35 @@ Check 'native: no bundles is unavailable' ((Invoke-NativeVerification @() $RG 'B
 $good = Invoke-NativeVerification @($x, (New-RgBundle)) $RG 'BurntSushi/ripgrep'
 Check 'native: one good bundle among others is enough' ($good.State -eq 'verified')
 
+# release bundles: message signatures made with cosign sign-blob, shipped next to the asset
+$SPD = '7265538b72a1ba746962f03a2e0ac0b99021cd5ec4ec65b8d70be47c7a08876f'
+$ACD = '37673145ec0f6ffedd8ccfdb73a2b97db378543331aa4af171db81fe9cb5ed29'
+$spText = [Text.Encoding]::UTF8.GetString((Read-Fx 'release-bundle-scoop-provenance-0.3.0.json'))
+$acText = [Text.Encoding]::UTF8.GetString((Read-Fx 'release-bundle-apt-cosign-0.8.2.json'))
+$mb = Test-NativeBundle ($spText | ConvertFrom-Json) $SPD
+Check 'release bundle: a cosign blob bundle verifies and names the repo and workflow' ($mb.State -eq 'verified' -and $mb.CertRepo -eq 'non7top/scoop-sigstore' -and $mb.Workflow -like '*release.yml*') ($mb | Out-String)
+$ab = Test-NativeBundle ($acText | ConvertFrom-Json) $ACD
+Check 'release bundle: a second real bundle (apt-cosign, .sigstore) verifies' ($ab.State -eq 'verified' -and $ab.CertRepo -eq 'non7top/apt-cosign') ($ab | Out-String)
+$t = Test-NativeBundle ($spText | ConvertFrom-Json) $RG
+Check 'release bundle: another digest fails' ($t.State -eq 'failed' -and $t.Detail -like '*another digest*') ($t | Out-String)
+$x = $spText | ConvertFrom-Json
+$x.messageSignature.signature = Edit-Char $x.messageSignature.signature 20
+$t = Test-NativeBundle $x $SPD
+Check 'release bundle: a changed file signature fails' ($t.State -eq 'failed') ($t | Out-String)
+$x = $spText | ConvertFrom-Json
+$x.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp = Edit-Char $x.verificationMaterial.tlogEntries[0].inclusionPromise.signedEntryTimestamp 30
+$t = Test-NativeBundle $x $SPD
+Check 'release bundle: a changed signed entry timestamp fails' ($t.State -eq 'failed' -and $t.Detail -like '*signed entry timestamp*') ($t | Out-String)
+$x = $spText | ConvertFrom-Json
+$x.verificationMaterial.tlogEntries[0].canonicalizedBody = Edit-Char $x.verificationMaterial.tlogEntries[0].canonicalizedBody 40
+$t = Test-NativeBundle $x $SPD
+Check 'release bundle: a changed log entry body fails' ($t.State -eq 'failed') ($t | Out-String)
+$saved = $script:NativeTrust.Fulcio
+$script:NativeTrust.Fulcio = @()
+$t = Test-NativeBundle ($spText | ConvertFrom-Json) $SPD
+Check 'release bundle: no built-in CA is unavailable, not failed' ($t.State -eq 'unavailable') ($t | Out-String)
+$script:NativeTrust.Fulcio = $saved
+
 # whole command with the native check on, no gh and no sigstore-shell-cli
 $script:NativeOn = $true
 Reset-Verifiers
@@ -646,6 +675,61 @@ $r = Run-Cmd @('ripgrep', '--no-receipt', '--policy', 'enforce')
 Check 'limit: the command prints one note, with the fix, and enforce does not fail on it' ($r.Code -eq 0 -and ([regex]::Matches($r.Text, 'GitHub API limit was reached')).Count -eq 1 -and $r.Text -match '1 file\(s\) were not looked up' -and $r.Text -match 'scoop config gh_token') $r.Text
 $script:TestCacheDir = $null
 Reset-RateLimitState
+
+# ---- check-file: the call a download hook in Scoop makes
+$rgUrl = 'https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-pc-windows-msvc.zip'
+$script:NativeOn = $true
+Reset-Verifiers
+Set-Routes $ripgrepRoutes
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: one line, verified by the native check, exit 0 under enforce' ($r.Code -eq 0 -and $r.Text -match 'provenance: built by BurntSushi/ripgrep, signature verified by native PowerShell check' -and @($r.Text.Trim() -split "`n").Count -eq 1) $r.Text
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--json')
+$cj = $r.Text | ConvertFrom-Json
+Check 'check-file --json: the result object' ($cj.verdict -eq 'attested-by-repo' -and $cj.verified -eq $true -and $cj.repo -eq 'BurntSushi/ripgrep') $r.Text
+$script:NativeOn = $false
+Reset-Verifiers
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: no verifier means exit 2 under enforce' ($r.Code -eq 2 -and $r.Text -match 'signature not verified') $r.Text
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'warn')
+Check 'check-file: the same under warn is exit 0' ($r.Code -eq 0 -and $r.Text -match 'signature not verified') $r.Text
+$r = Run-Cmd @('check-file', 'x.zip', '--url', 'https://example.org/x.zip', '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: a URL that is not a GitHub release is skipped, exit 0' ($r.Code -eq 0 -and $r.Text -match 'provenance: not a GitHub release download URL') $r.Text
+Set-Routes @((Route 'attestations' (New-Resp 404 '{}')))
+$r = Run-Cmd @('check-file', 'nofile.zip', '--url', $rgUrl, '--sha256', $RG, '--policy', 'enforce')
+Check 'check-file: no attestation is a note, exit 0 under enforce' ($r.Code -eq 0 -and $r.Text -match 'provenance: no attestation found') $r.Text
+$r = Run-Cmd @('check-file', 'nofile.zip')
+Check 'check-file: missing options are refused, exit 1' ($r.Code -eq 1 -and $r.Text -match 'needs <file>, --url and --sha256') $r.Text
+Set-Routes $ripgrepRoutes
+
+
+# release bundles found next to the asset, through check-file
+$spUrl = 'https://github.com/non7top/scoop-sigstore/releases/download/v0.3.0/scoop-provenance.ps1'
+$acUrl = 'https://github.com/non7top/apt-cosign/releases/download/v0.8.2/apt-cosign_0.8.2_amd64.deb'
+$script:NativeOn = $true
+Reset-Verifiers
+Set-Routes @((Route 'v0\.3\.0/scoop-provenance\.ps1\.cosign\.bundle$' (New-Resp 200 $spText)))
+$r = Run-Cmd @('check-file', 'x', '--url', $spUrl, '--sha256', $SPD, '--policy', 'enforce')
+Check 'release bundle: found next to the asset, verified, and no API request' ($r.Code -eq 0 -and $r.Text -match 'provenance: built by non7top/scoop-sigstore, signature verified by native PowerShell check \(release bundle\)' -and @($script:HttpLog | Where-Object { $_ -match 'api\.github\.com' }).Count -eq 0 -and @($script:HttpLog).Count -eq 3) (($script:HttpLog -join ' ') + ' ' + $r.Text)
+Set-Routes @((Route 'v0\.8\.2/apt-cosign_0\.8\.2_amd64\.deb\.sigstore$' (New-Resp 200 $acText)))
+$r = Run-Cmd @('check-file', 'x', '--url', $acUrl, '--sha256', $ACD, '--policy', 'enforce')
+Check 'release bundle: the .sigstore name of apt-cosign works too' ($r.Code -eq 0 -and $r.Text -match 'built by non7top/apt-cosign, signature verified by native PowerShell check \(release bundle\)') $r.Text
+$bf = Join-Path $tmp 'explicit-bundle.json'
+[IO.File]::WriteAllText($bf, $spText)
+Set-Routes @()
+$r = Run-Cmd @('check-file', 'x', '--url', $spUrl, '--sha256', $SPD, '--bundle', $bf, '--policy', 'enforce')
+Check 'release bundle: --bundle with a path is used, with no request at all' ($r.Code -eq 0 -and $r.Text -match 'signature verified by native PowerShell check \(release bundle\)' -and @($script:HttpLog).Count -eq 0) (($script:HttpLog -join ' ') + ' ' + $r.Text)
+Set-Routes @((Route 'v0\.3\.0/scoop-provenance\.ps1\.cosign\.bundle$' (New-Resp 200 $spText)))
+$r = Run-Cmd @('check-file', 'x', '--url', $spUrl, '--sha256', $RG, '--policy', 'enforce')
+Check 'release bundle: a bundle for another digest is verification-failed, exit 2' ($r.Code -eq 2 -and $r.Text -match 'verification-failed|did not verify' -and $r.Text -match 'another digest') $r.Text
+$script:NativeTrust.Fulcio = @()
+$r = Run-Cmd @('check-file', 'x', '--url', $spUrl, '--sha256', $SPD, '--policy', 'enforce')
+Check 'release bundle: one that cannot be judged falls back to the lookup and says so, exit 0 when nothing is attested' ($r.Code -eq 0 -and $r.Text -match 'no attestation found' -and @($script:HttpLog | Where-Object { $_ -match 'api\.github\.com' }).Count -eq 1) $r.Text
+$script:NativeTrust.Fulcio = $saved
+Set-Routes @((Route 'v0\.3\.0/scoop-provenance\.ps1\.cosign\.bundle$' (New-Resp 200 $spText)))
+$r = Run-Cmd @('check-file', 'x', '--url', $spUrl, '--sha256', $SPD, '--policy', 'enforce', '--verifier', 'gh')
+Check 'release bundle: not looked for when another verifier is chosen' (@($script:HttpLog | Where-Object { $_ -match 'releases/download' }).Count -eq 0) ($script:HttpLog -join ' ')
+$script:NativeOn = $false
+Reset-Verifiers
 Set-Routes $ripgrepRoutes
 
 # ---- status
