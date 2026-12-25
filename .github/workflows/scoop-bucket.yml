@@ -30,7 +30,7 @@ permissions:
 jobs:
   test:
     if: github.event_name != 'schedule' && github.event_name != 'workflow_run'
-    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@34492c05e93803fdaff150262c6ed5d62c51ed79 # master
+    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@32e6091ceca600db4cf13b2e48c8665d455aea68 # master
     # A called workflow's jobs, skipped ones included, may not ask for more than the caller job allows.
     permissions:
       contents: write
@@ -66,7 +66,7 @@ jobs:
   autoupdate:
     needs: stale
     if: needs.stale.outputs.stale == 'true'
-    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@34492c05e93803fdaff150262c6ed5d62c51ed79 # master
+    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@32e6091ceca600db4cf13b2e48c8665d455aea68 # master
     permissions:
       contents: write
       pull-requests: write
@@ -79,7 +79,7 @@ jobs:
   verify-update:
     needs: autoupdate
     if: needs.autoupdate.outputs.updated == 'true'
-    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@34492c05e93803fdaff150262c6ed5d62c51ed79 # master
+    uses: non7top/sigstore-shell/.github/workflows/scoop.yml@32e6091ceca600db4cf13b2e48c8665d455aea68 # master
     permissions:
       contents: write
       pull-requests: write
